@@ -34,6 +34,7 @@ It's one Python file with nothing to install. It needs Python 3.9+ and at least 
 ## What you see
 
 - **Spinning:** working. **Red:** needs you. **Grey:** finished, your turn.
+- **Where it runs:** every wheel says which app it is and whether it runs on this Mac or in the cloud. Cloud wheels have a dotted ring. The line at the top says how many will pause if your Mac sleeps.
 - **Small wheels:** that session's subagents.
 - **Yellow line on the tyre:** how full its context window is.
 - **Small cog:** it finished, but left a command running in the background.

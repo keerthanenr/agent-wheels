@@ -1248,9 +1248,9 @@ class Handler(BaseHTTPRequestHandler):
             if self.path.endswith("?looking"):
                 LOOKED["at"] = time.time()
             here = self.local()  # opening a Terminal tab only helps on this computer
-            agents = [dict({k: v for k, v in a.items() if k not in ("tty", "cwd")}, place=place_id(a["cwd"]) if a.get("cwd") else a["id"],
+            agents = [dict({k: v for k, v in a.items() if k not in ("tty", "cwd")}, place=place_id(a["cwd"]) if a.get("cwd") else a["id"], cloud=a.get("app") == "grokbot",
                            canOpen=bool(here and (a.get("tty") or a.get("app") == "grokbot"))) for a in with_asks(STATE["agents"])]
-            body = dict(STATE, agents=agents, now=time.time(), demo=DEMO, canStart=here, alerts=alerts_on(), phones=len(load(DEVICES, [])),
+            body = dict(STATE, agents=agents, now=time.time(), demo=DEMO, computer="Mac" if sys.platform == "darwin" else "computer", canStart=here, alerts=alerts_on(), phones=len(load(DEVICES, [])),
                         jobs=[{"id": j["id"], "text": j["text"], "app": j.get("app") or "claude",
                                "place": place_id(j["path"]) if j["path"] else j.get("app"), "folder": place_name(j["path"]) if j["path"] else ""} for j in jobs()],
                         apps=apps() if here else [],
@@ -1337,7 +1337,7 @@ main{flex:1 0 auto;min-height:440px;position:relative;overflow:clip}
 .rim,.sp{fill:none;stroke:var(--rim);transition:stroke .4s}.hub{fill:var(--hub);transition:fill .4s}.val{stroke:var(--hub);stroke-linecap:round}
 .need .disc{fill:var(--red)}.need .rim,.need .sp{stroke:#fff}.need .hub{fill:#fff}.need .st{font-weight:600}
 .idle .tire,.idle .rim,.idle .sp,.idle .val{stroke:var(--off)}.idle .hub{fill:var(--off)}
-.bg,.bn{display:none}.back .bg,.back .bn{display:block}.bgo{fill:var(--zone)}.bgc{fill:none;stroke:var(--ink);stroke-width:3.5}.bgt{stroke:var(--ink);stroke-width:3.5}.bgr{animation:cog 5s linear infinite}@keyframes cog{to{transform:rotate(360deg)}}
+.bg{display:none}.back .bg{display:block}.bgo{fill:var(--zone)}.bgc{fill:none;stroke:var(--ink);stroke-width:3.5}.bgt{stroke:var(--ink);stroke-width:3.5}.bgr{animation:cog 5s linear infinite}@keyframes cog{to{transform:rotate(360deg)}}
 .belt{fill:none;stroke:var(--chain);stroke-width:4;stroke-dasharray:6 4}
 text{fill:var(--ink);text-anchor:middle;paint-order:stroke;stroke:var(--zone);stroke-width:7px;stroke-linejoin:round}.nm{font-weight:600}.hp .nm{font-weight:400}#you text{stroke:var(--bg)}
 #none{position:absolute;inset:auto 16px 32px;margin:0;text-align:center;font-size:18px}
@@ -1358,7 +1358,7 @@ footer{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px 36px;
 .go p{margin:10px 0 6px}footer small{display:block;font-size:14px}.key{display:inline-block;width:22px;height:22px;vertical-align:-6px;margin-right:6px}
 footer h2{margin:0 0 4px;font-size:17px}footer h2 span{font-weight:400}footer ul{list-style:none;margin:0;padding:0}footer li{display:flex;align-items:center;gap:6px;min-height:44px}footer li span{flex:1;line-height:1.2;overflow-wrap:anywhere}
 footer li button{padding:0 10px;font-size:15px;background:none;color:var(--ink);text-decoration:underline;text-underline-offset:3px}.no{opacity:.8}
-[hidden]{display:none!important}
+[hidden]{display:none!important}.sky{stroke:var(--chain);stroke-width:2;stroke-dasharray:3 8;stroke-linecap:round}
 #add{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;gap:6px;margin:8px 0}#add input,#add select{height:44px;padding:0 12px;border:2px solid var(--off);border-radius:8px;background:var(--zone);color:var(--ink);font:16px "IBM Plex Sans Condensed","Arial Narrow",sans-serif}#add input{grid-column:1/-1}#add :is(input,select):focus{outline:0;border-color:var(--ink)}#add button{border-radius:8px}#add select[hidden]+button{grid-column:3}#add select:has(+[hidden]){grid-column:1/3}#qs button{padding:0;min-height:0;margin-left:8px;background:none;color:var(--ink);text-decoration:underline;text-underline-offset:3px}#qs{margin:8px 0 0;font-weight:600}#q{max-height:176px;overflow:auto}
 @media(max-width:960px){footer{grid-template-columns:repeat(2,minmax(0,1fr))}.go{grid-column:1/-1}}
 @media(max-width:640px){footer{grid-template-columns:minmax(0,1fr)}}
@@ -1374,9 +1374,12 @@ footer li button{padding:0 10px;font-size:15px;background:none;color:var(--ink);
 {
 const $=i=>document.getElementById(i),svg=$('svg'),stage=$('stage'),card=$('card'),still=matchMedia('(prefers-reduced-motion:reduce)').matches;
 // leads = sessions, each with its helpers in .hs. all = every wheel. Wheels keep their object between updates, so they keep turning.
-const you={x:0,y:0,a:.6,v:0};let leads=[],all=[],nodes=new Map(),shape=null,tall=false,ready=false,online=false,now=0,turn=0,open=null,pinned=false,timer,listed='',drawn='',pick=null,sent='',queue=[],spots=[],tools=[],tooled='',canStart=false,alerts=true,starting=false,queued='',spotted='';const KEY='__PAGE_KEY__';
+const you={x:0,y:0,a:.6,v:0};let leads=[],all=[],nodes=new Map(),shape=null,tall=false,ready=false,online=false,now=0,turn=0,open=null,pinned=false,timer,listed='',drawn='',pick=null,sent='',queue=[],spots=[],tools=[],tooled='',canStart=false,computer='computer',alerts=true,starting=false,queued='',spotted='';const KEY='__PAGE_KEY__';
 const WAIT={'permission prompt':'Needs your OK','input needed':'Question for you'};
 const RESTING=new Set(['quiet','ready','offline']),cloud=j=>j.app==='grokbot'||j.app.startsWith('bot:');
+const maker=a=>a.app==='codex'?'Codex':a.app==='grokbot'?'Grok':'Claude',home=a=>a.cloud?'In the cloud':'This '+computer;
+// Work on this computer stops when it sleeps. Work in the cloud doesn't.
+const pauses=()=>leads.filter(a=>!a.cloud&&(a.status==='working'||a.status==='background')).length;
 const span=s=>{const m=Math.max(1,Math.round(s/60));return m<60?m+'m':m<1440?`${Math.floor(m/60)}h ${m%60}m`:`${Math.floor(m/1440)}d ${Math.floor(m%1440/60)}h`};
 const behind=a=>{const n=a.background?.count;return n>1?`${n} commands are`:'A command is'};
 const look=a=>a.helper?{k:'go',s:'Helping',d:`Working for ${a.p.name}.`}:{
@@ -1425,7 +1428,7 @@ function build(){const w=stage.clientWidth;if(!w)return;tall=w<700;arrange();
  stage.style.minHeight='';const least=H*(tall?wide:Math.min(wide,.62));if(least>stage.clientHeight)stage.style.minHeight=Math.ceil(least)+'px';
  const h=stage.clientHeight,k=Math.min(wide,h/H),vw=w/k,vh=h/k;
  svg.setAttribute('viewBox',`${(box[0]+box[2]-vw)/2} ${(box[1]+box[3]-vh)/2} ${vw} ${vh}`);
- svg.innerHTML=leads.map(a=>`<circle class="zone" cx="${a.x}" cy="${a.y+14}" r="${a.z}"/>`).join('')+all.map((a,i)=>belt(a.p||you,a,i)).join('')+all.map(wheel).join('')+crank();
+ svg.innerHTML=leads.map(a=>`<circle class="zone${a.cloud?' sky':''}" cx="${a.x}" cy="${a.y+14}" r="${a.z}"/>`).join('')+all.map((a,i)=>belt(a.p||you,a,i)).join('')+all.map(wheel).join('')+crank();
  const f=16/k,g=14/k;
  for(const e of svg.querySelectorAll('.w')){const a=all[e.dataset.i];a.el=e;a.rot=e.querySelector('.rot');
   [['.nm',f,1.15*f],['.st',g,1.15*f+1.2*g],['.bn',g,1.15*f+2.4*g]].forEach(([q,size,dy])=>{const t=e.querySelector(q);t.style.fontSize=(a.helper?g:size)+'px';t.setAttribute('y',a.r+dy)})}
@@ -1434,10 +1437,10 @@ function build(){const w=stage.clientWidth;if(!w)return;tall=w<700;arrange();
  ready=true;paint();if(open){fill();place()}}
 
 function paint(){if(!ready)return;
- for(const a of all){const s=look(a),e=a.el,bn=a.status==='background'?`${a.background?.count||1} in background`:'';
-  e.setAttribute('class','w '+s.k+(a.helper?' hp':'')+(bn?' back':'')+(open===a?' on':''));
-  put(e.querySelector('.nm'),cut(a.name,a.helper?(tall?10:13):21));put(e.querySelector('.st'),a.helper?'':(a.app==='codex'?'Codex: ':a.id.startsWith('bot:')?'Grok: ':'')+s.s);put(e.querySelector('.bn'),bn);
-  e.setAttribute('aria-label',`${a.name}, ${a.app==='codex'?'Codex, ':a.id.startsWith('bot:')?'Grok Bot, ':''}${s.s}${bn?', '+bn:''}`);e.querySelector('.tok').setAttribute('stroke-dasharray',pct(a)+' 200')}
+ for(const a of all){const s=look(a),e=a.el,back=a.status==='background',bn=a.helper?'':home(a)+(back?`, ${a.background?.count||1} in background`:'');
+  e.setAttribute('class','w '+s.k+(a.helper?' hp':'')+(back?' back':'')+(open===a?' on':''));
+  put(e.querySelector('.nm'),cut(a.name,a.helper?(tall?10:13):21));put(e.querySelector('.st'),a.helper?'':maker(a)+': '+s.s);put(e.querySelector('.bn'),bn);
+  e.setAttribute('aria-label',`${a.name}, ${a.helper?'':maker(a)+', '}${s.s}${bn?', '+bn:''}`);e.querySelector('.tok').setAttribute('stroke-dasharray',pct(a)+' 200')}
  const n=leads.filter(a=>!RESTING.has(a.status)).length;put($('sum'),n?`${n} session${n>1?'s':''} on the go`:'Nothing running');$('none').hidden=leads.length>0||!online;
  const N=nextUp();put($('hold'),N.l);put($('nx'),N.d);$('hold').disabled=!N.f;lists();jobs()}
 
@@ -1481,7 +1484,7 @@ function usage(u){const e=$('use');e.replaceChildren();
  line('small',now-u.at<90?'Updated just now':`Updated ${span(now-u.at)} ago`)}
 
 function fill(){const a=open,s=look(a),more=a.hs?.length<a.helpers?.length?` ${a.helpers.length-a.hs.length} more helpers are not drawn.`:'';
- put($('cn'),a.name);put($('cs'),s.s);$('cs').className='s '+s.k;put($('cd'),s.d+more+(a.folder?` Folder: ${a.folder}.`:'')+(a.app==='codex'?' Running in Codex.':a.id.startsWith('bot:')?' One of your Grok Bots.':''));
+ put($('cn'),a.name);put($('cs'),s.s);$('cs').className='s '+s.k;put($('cd'),s.d+more+(a.folder?` Folder: ${a.folder}.`:'')+(a.helper?'':a.cloud?` Runs in xAI's cloud, so it keeps going when your ${computer} sleeps.`:` Runs on this ${computer}, so it pauses when your ${computer} sleeps.`));
  $('cx').hidden=a.tokens==null;if(a.tokens!=null)put($('ct'),`${fmt(a.tokens)} of ${a.contextKnown?'':'about '}${fmt(a.context)} tokens in memory${pct(a)>85?', nearly full':''}`);$('cb').style.width=pct(a)+'%';actions(a)}
 const mk=(tag,text,cls,fn)=>{const e=document.createElement(tag);if(text)e.textContent=text;if(cls)e.className=cls;if(fn)e.onclick=fn;return e};
 const tell=t=>{$('say').hidden=!t;put($('say'),t||'')};
@@ -1529,10 +1532,10 @@ function sync(list){const next=new Map(),keep=d=>{const a=Object.assign(nodes.ge
  leads=list.map(keep);for(const a of leads)a.hs=a.helpers.slice(0,5).map(h=>Object.assign(keep(h),{helper:1,p:a,context:200000}));
  nodes=next;all=[...next.values()];if(open&&!next.has(open.id))hide()}
 async function refresh(){
- try{const r=await fetch(document.hasFocus()&&!document.hidden?'state?looking':'state',{signal:AbortSignal.timeout(8000)});if(!r.ok)throw 0;const d=await r.json();online=!d.error&&d.at>0;now=d.now;queue=d.jobs;spots=d.places;tools=d.apps;canStart=d.canStart;$('set').hidden=!canStart;alerts=d.alerts;put($('al'),alerts?'Turn alerts off':'Turn alerts on');$('fg').hidden=!d.phones;sync(d.agents);
+ try{const r=await fetch(document.hasFocus()&&!document.hidden?'state?looking':'state',{signal:AbortSignal.timeout(8000)});if(!r.ok)throw 0;const d=await r.json();online=!d.error&&d.at>0;now=d.now;queue=d.jobs;spots=d.places;tools=d.apps;canStart=d.canStart;computer=d.computer;$('set').hidden=!canStart;alerts=d.alerts;put($('al'),alerts?'Turn alerts off':'Turn alerts on');$('fg').hidden=!d.phones;sync(d.agents.sort((a,b)=>a.cloud-b.cloud));
   const s=all.map(a=>a.id+(a.p?.id||'')).join();if(s!==shape){shape=s;build()}else paint();
-  if(open){fill();place()}usage(d.usage);if(d.demo)put($('use').lastChild,'Demo with made-up sessions');const n=stuck().length;
-  put($('sub'),d.error?`Can't read your sessions: ${d.error}`:!online?'Looking for your sessions\u2026':n?`${n} ${n>1?'wheels need':'wheel needs'} you.`:leads.length?'Nothing is stuck.':'')
+  if(open){fill();place()}usage(d.usage);if(d.demo)put($('use').lastChild,'Demo with made-up sessions');const n=stuck().length,p=pauses();
+  put($('sub'),(d.error?`Can't read your sessions: ${d.error}`:!online?'Looking for your sessions\u2026':n?`${n} ${n>1?'wheels need':'wheel needs'} you.`:leads.length?'Nothing is stuck.':'')+(online&&leads.length?` ${p||'Nothing'} will pause if your ${computer} sleeps.`:''))
  }catch(e){online=false;paint();put($('sub'),"Can't reach your computer. It may be asleep, or wheels.py isn't running.")}}
 async function load(){await refresh();setTimeout(load,document.hidden?15000:online?3000:1000)}
 let last=performance.now();
