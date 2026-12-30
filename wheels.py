@@ -1,0 +1,722 @@
+#!/usr/bin/env python3
+"""Agent wheels: every Claude Code session on this computer, drawn as a spinning wheel.
+
+  python3 wheels.py            start it, then open http://localhost:8799
+  python3 wheels.py demo       try it with made-up sessions, without touching Claude Code
+  python3 wheels.py setup      also show Max plan usage, and answer stuck sessions from the page
+                               (adds a status line and a PermissionRequest hook to Claude Code)
+  python3 wheels.py unsetup    take both out again
+
+It listens on this computer only. The page gets names, folders, status and token counts.
+The one piece of chat it shows is what a stuck session is asking you: the question and its
+choices, or what it wants permission to do. That stays in memory and is never saved.
+"""
+import errno, glob, hmac, http.client, json, os, secrets, shlex, shutil, subprocess, sys, tempfile, threading, time, uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+PORT = int(os.environ.get("WHEELS_PORT", "8799"))
+CONFIG = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+STORE = os.environ.get("WHEELS_HOME") or os.path.expanduser("~/.wheels")
+SETTINGS = os.path.join(CONFIG, "settings.json")
+DEFAULT_CONTEXT = 1_000_000  # used until the status line reports the real size
+
+
+def load(path, default=None):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def save(path, data, mode=0o600):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+# ---- reading sessions -------------------------------------------------------
+
+def claude_bin():
+    found = os.environ.get("WHEELS_CLAUDE") or shutil.which("claude")
+    if found:
+        return found
+    for p in ("~/.local/bin/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude"):
+        if os.path.exists(os.path.expanduser(p)):
+            return os.path.expanduser(p)
+    raise RuntimeError("Can't find the claude command.")
+
+
+def tail(path, size=400_000):
+    """Last lines of a transcript, newest first, as dicts."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - size))
+            lines = f.read().splitlines()
+    except OSError:
+        return
+    for line in reversed(lines):
+        try:
+            yield json.loads(line)
+        except ValueError:
+            continue
+
+
+def tokens(path):
+    """Tokens in memory at the last reply. Transcripts aren't a stable format, so fail soft."""
+    for size in (400_000, 8_000_000):  # look further back when screenshots or long outputs fill the end of the log
+        for o in tail(path, size):
+            usage = (o.get("message") or {}).get("usage") if isinstance(o.get("message"), dict) else None
+            if o.get("type") == "assistant" and usage:
+                return sum(usage.get(k) or 0 for k in (
+                    "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"))
+    return None
+
+
+def title(path):
+    for o in tail(path):
+        if o.get("type") in ("custom-title", "ai-title"):
+            return o.get("customTitle") or o.get("aiTitle")
+    return None
+
+
+def helpers(folder):
+    out = []
+    for meta in glob.glob(os.path.join(glob.escape(folder), "subagents", "*.meta.json")):
+        log = meta[:-len(".meta.json")] + ".jsonl"
+        info = load(meta, {})
+        try:
+            fresh = time.time() - os.path.getmtime(log) < 900
+        except OSError:
+            continue
+        if fresh and not info.get("finished"):
+            out.append({"id": os.path.basename(log)[:-6], "name": info.get("description") or info.get("agentType") or "Helper",
+                        "tokens": tokens(log)})
+    return sorted(out, key=lambda h: h["id"])
+
+
+def seconds(etime):
+    """ps elapsed time, [[dd-]hh:]mm:ss, as seconds."""
+    days, _, rest = etime.rpartition("-")
+    total = 0
+    for part in rest.split(":"):
+        total = total * 60 + int(part)
+    return total + int(days or 0) * 86400
+
+
+def background(pid):
+    """How many commands a finished session left running, and for how long. Never the commands themselves."""
+    try:
+        rows = subprocess.run(["ps", "-axo", "ppid=,etime=,command="], capture_output=True, text=True,
+                              errors="replace", timeout=5).stdout.splitlines()
+        ages = [seconds(r[1]) for r in (row.split(None, 2) for row in rows)
+                if len(r) == 3 and r[0] == str(pid) and "shell-snapshots" in r[2]]
+    except (OSError, ValueError, subprocess.SubprocessError):
+        ages = []
+    return {"count": len(ages), "seconds": max(ages, default=None)}
+
+
+STATUS = {"busy": "working", "working": "working", "waiting": "needs", "blocked": "needs",
+          "idle": "idle", "shell": "background", "done": "done", "failed": "failed", "stopped": "stopped"}
+
+
+def snapshot():
+    run = subprocess.run([claude_bin(), "agents", "--json"], capture_output=True, text=True, timeout=20,
+                         cwd=os.path.expanduser("~"), stdin=subprocess.DEVNULL)
+    if run.returncode:
+        raise RuntimeError((run.stderr or "claude agents failed").strip()[:200])
+    live = load(os.path.join(STORE, "sessions.json"), {})
+    out = []
+    for s in json.loads(run.stdout):
+        sid = s.get("sessionId") or s.get("id") or str(s.get("pid"))
+        raw = s.get("state") if s.get("state") in ("blocked", "failed", "stopped") else s.get("status") or s.get("state")
+        # `claude agents` says "busy" when only a background command is left running. The session file knows better.
+        own = load(os.path.join(CONFIG, "sessions", f"{s.get('pid')}.json"), {})
+        own = own if own.get("sessionId") == sid else {}
+        if raw == "busy" and own.get("status") == "shell":
+            raw = "shell"
+        logs = glob.glob(os.path.join(glob.escape(CONFIG), "projects", "*", glob.escape(sid) + ".jsonl"))
+        seen = live.get(sid, {})
+        used = tokens(logs[0]) if logs else None
+        size = seen.get("size")
+        out.append({
+            "id": sid, "tty": tty(s.get("pid")) if sys.platform == "darwin" else None, "name": seen.get("name") or (title(logs[0]) if logs else None) or s.get("name") or os.path.basename(s.get("cwd") or "") or "Claude",
+            "folder": os.path.basename(s.get("cwd") or ""), "status": STATUS.get(raw, "idle"),
+            "background": background(s.get("pid")) if raw == "shell" else None,
+            "waitingFor": s.get("waitingFor") if s.get("waitingFor") in ("permission prompt", "input needed") else None,
+            "since": own.get("statusUpdatedAt"), "startedAt": s.get("startedAt"), "tokens": used,
+            "context": size or DEFAULT_CONTEXT, "contextKnown": bool(size),
+            "helpers": helpers(logs[0][:-len(".jsonl")]) if logs else []})
+    return sorted(out, key=lambda a: a["startedAt"] or 0)
+
+
+STATE = {"agents": [], "error": None, "at": 0}
+
+
+# ---- answering a stuck session, through Claude Code's PermissionRequest hook --------
+# Claude Code runs `wheels.py hook` when it asks you something, and shows its own prompt as usual.
+# The hook offers the question to the page once a second. Whichever is answered first wins.
+
+TOKEN = os.path.join(STORE, "token")   # lets the hook, and nothing else, hand questions to the page
+PAGE_KEY = secrets.token_hex(16)       # lets our own page, and no other website, send answers
+ASKS, LOCK = {}, threading.Lock()
+LONGEST = 4000
+
+
+def describe(tool, given):
+    """The part of a request that you need to see to answer it."""
+    if tool == "AskUserQuestion":
+        return {"kind": "question", "questions": [
+            {"question": q["question"], "multi": bool(q.get("multiSelect")),
+             "options": [{"label": o["label"], "description": o.get("description") or ""} for o in q.get("options") or []]}
+            for q in given["questions"]]}
+    detail = given.get("command") or given.get("file_path") or given.get("url")
+    if not detail or tool in ("Edit", "Write", "NotebookEdit") or len(given) > 3:
+        detail = json.dumps(given, indent=1, ensure_ascii=False)
+    if tool == "Bash" and given.get("command"):
+        detail = given["command"]
+    return {"kind": "permission", "tool": tool, "detail": detail[:LONGEST], "cut": len(detail) > LONGEST}
+
+
+def offer(d):
+    """The hook checks in: remember what it asks, and hand over the answer if there is one."""
+    with LOCK:
+        for key in [k for k, a in ASKS.items() if time.time() - a["seen"] > 5]:
+            del ASKS[key]
+        ask = ASKS.setdefault(d["key"], {"since": time.time(), "session": d["session"], "show": d["show"], "answer": None})
+        ask["seen"] = time.time()
+        if ask["answer"]:
+            del ASKS[d["key"]]
+        return {"answer": ask["answer"]}
+
+
+def answer(d):
+    with LOCK:
+        ask = ASKS.get(d.get("key"))
+        if not ask or time.time() - ask["seen"] > 5:
+            return "That was already answered."
+        if ask["show"]["kind"] == "question":
+            given = d.get("answers")
+            wanted = {q["question"] for q in ask["show"]["questions"]}
+            if not isinstance(given, dict) or set(given) != wanted or not all(isinstance(v, str) and v.strip() for v in given.values()):
+                return "That answer isn't complete."
+            ask["answer"] = {"answers": given}
+        elif d.get("allow") is True and not ask["show"]["cut"]:
+            ask["answer"] = {"allow": True}
+        elif d.get("allow") is False:
+            ask["answer"] = {"allow": False}
+        else:
+            return "That can't be allowed from here. Open the chat."
+
+
+def with_asks(agents):
+    with LOCK:
+        live = sorted(((k, a) for k, a in ASKS.items() if time.time() - a["seen"] < 5 and not a["answer"]), key=lambda x: x[1]["since"])
+    out = []
+    for agent in agents:
+        ask = next(({"key": k, **a["show"]} for k, a in live if a["session"] == agent["id"]), None)
+        if ask:
+            agent = dict(agent, status="needs", ask=ask, waitingFor="input needed" if ask["kind"] == "question" else "permission prompt")
+        out.append(agent)
+    return out
+
+
+def session_status(sid):
+    for path in glob.glob(os.path.join(glob.escape(CONFIG), "sessions", "*.json")):
+        d = load(path, {})
+        if d.get("sessionId") == sid:
+            return d.get("status")
+    return None
+
+
+def hook():
+    """Any failure here means no output, and Claude Code's own prompt carries on as normal."""
+    d = json.load(sys.stdin)
+    sid, tool, given = d["session_id"], d["tool_name"], d["tool_input"]
+    if tool == "ExitPlanMode" or session_status(sid) is None:  # plans are too long to approve here; scripts have nobody to ask
+        return
+    ask = {"key": uuid.uuid4().hex, "session": sid, "show": describe(tool, given)}
+    waiting = time.time() + 5  # Claude Code takes a moment to mark the session as waiting
+    while os.getppid() != 1:
+        if session_status(sid) == "waiting":
+            waiting = time.time() + 2
+        elif time.time() > waiting:
+            return  # answered in the terminal
+        got = None
+        try:
+            with open(TOKEN, encoding="utf-8") as f:
+                key = json.load(f)
+            c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=3)
+            c.request("POST", "/ask", json.dumps(ask), {"Content-Type": "application/json", "X-Wheels": key})
+            res = c.getresponse()
+            if res.status == 200:
+                got = json.loads(res.read())["answer"]
+            c.close()
+        except (OSError, ValueError, http.client.HTTPException):
+            pass  # the page isn't running right now
+        if got:
+            if "answers" in got:
+                decision = {"behavior": "allow", "updatedInput": dict(given, answers=got["answers"])}
+            elif got["allow"]:
+                decision = {"behavior": "allow"}
+            else:
+                decision = {"behavior": "deny", "message": "The user said no to this, from their Agent wheels page."}
+            return print(json.dumps({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}}))
+        time.sleep(1)
+
+
+OPEN_TAB = """on run argv
+tell application "Terminal"
+repeat with w in windows
+repeat with t in tabs of w
+if tty of t is item 1 of argv then
+set selected of t to true
+set index of w to 1
+activate
+return "ok"
+end if
+end repeat
+end repeat
+end tell
+return "missing"
+end run"""
+
+
+def tty(pid):
+    try:
+        t = subprocess.run(["ps", "-o", "tty=", "-p", str(int(pid))], capture_output=True, text=True, timeout=5).stdout.strip()
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        return None
+    return "/dev/" + t if t and not t.startswith("?") else None
+
+
+def open_chat(sid):
+    where = next((a.get("tty") for a in STATE["agents"] if a["id"] == sid), None)
+    if not where:
+        return "That chat isn't in a Terminal tab."
+    try:
+        run = subprocess.run(["osascript", "-e", OPEN_TAB, where], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return "Couldn't reach Terminal."
+    if run.returncode:
+        return "macOS didn't allow it. Check System Settings, Privacy & Security, Automation."
+    return None if run.stdout.strip() == "ok" else "Couldn't find its tab. It may be in another terminal app."
+
+
+def poll():
+    while True:
+        try:
+            STATE.update(agents=snapshot(), error=None, at=time.time())
+        except Exception as e:  # keep serving, and say what broke
+            STATE["error"] = str(e)[:200]
+        time.sleep(3)
+
+
+# ---- demo, with made-up sessions ----------------------------------------------
+
+DEMO = False
+DEMO_ASKS = {
+    "gym": describe("AskUserQuestion", {"questions": [{"question": "How many days a week can you actually train?", "options": [
+        {"label": "Three days", "description": "Full body each time"},
+        {"label": "Four days", "description": "Upper and lower split"},
+        {"label": "It changes", "description": "Make the plan flexible"}]}]}),
+    "shop": describe("Bash", {"command": "npm run test:checkout"}),
+}
+
+
+def demo():
+    """Two sessions get stuck, wait for you, work for a while, finish, then get stuck again."""
+    start = time.time()
+    free = {sid: 0.0 for sid in DEMO_ASKS}  # when each one last got its answer
+    while True:
+        t = time.time()
+
+        def agent(sid, name, folder, status, tokens, helpers=(), **more):
+            busy = (t - start) * 40 if status == "working" else 0
+            return {"id": sid, "tty": None, "name": name, "folder": folder, "status": status, "background": None, "waitingFor": None,
+                    "since": (t - 480) * 1000, "startedAt": 1, "tokens": int(tokens + busy), "context": 200_000, "contextKnown": True,
+                    "helpers": [{"id": f"{sid}-{i}", "name": n, "tokens": 20_000 + 17_000 * i} for i, n in enumerate(helpers)], **more}
+
+        def state(sid):
+            return "working" if t - free[sid] < 25 else "idle" if t - free[sid] < 35 else "needs"
+
+        for sid, show in DEMO_ASKS.items():
+            if state(sid) == "needs" and offer({"key": "demo-" + sid, "session": sid, "show": show})["answer"]:
+                free[sid] = time.time()
+        STATE.update(error=None, at=t, agents=[
+            agent("shop", "Checkout rebuild", "shop", state("shop"), 122_000, ("Cart page", "Database", "Tests")),
+            agent("posts", "Next week's posts", "social", "working", 61_000, ("Trends", "Captions")),
+            agent("gym", "Gym routine", "fitness", state("gym"), 18_000),
+            agent("trip", "Weekend in Lisbon", "travel", "background", 44_000, background={"count": 1, "seconds": 5400})])
+        time.sleep(1)
+
+
+# ---- plan usage, through Claude Code's status line ---------------------------
+
+def statusline():
+    d = json.load(sys.stdin)
+    ctx = d.get("context_window") or {}
+    limits = {k: v for k, v in (d.get("rate_limits") or {}).items() if k in ("five_hour", "seven_day") and v}
+    if limits:
+        path = os.path.join(STORE, "usage.json")
+        save(path, dict(load(path, {}), at=time.time(), **limits))
+    path = os.path.join(STORE, "sessions.json")
+    seen = {k: v for k, v in load(path, {}).items() if time.time() - v.get("at", 0) < 7 * 86400}
+    seen[d.get("session_id", "")] = {"name": d.get("session_name"), "size": ctx.get("context_window_size"), "at": time.time()}
+    save(path, seen)
+    bits = [f"{label} {100 - limits[k]['used_percentage']:.0f}% left"
+            for k, label in (("five_hour", "5h"), ("seven_day", "week")) if k in limits]
+    print(" · ".join(bits))
+
+
+def our_line(what):
+    return f"{shlex.quote(sys.executable)} {shlex.quote(os.path.abspath(__file__))} {what}"
+
+
+def is_ours(command, what):
+    return "wheels.py" in (command or "") and command.endswith(" " + what)
+
+
+def setup(remove=False):
+    cfg = load(SETTINGS)
+    if cfg is None:
+        if os.path.exists(SETTINGS):
+            sys.exit(f"{SETTINGS} isn't valid JSON, so I've left it alone.")
+        cfg = {}
+    line = cfg.get("statusLine")
+    ours = is_ours((line or {}).get("command"), "statusline")
+    hooks = cfg.get("hooks") or {}
+    # Take out any earlier copy of our hook, leaving everyone else's alone.
+    asks = [dict(g, hooks=[h for h in g.get("hooks", []) if not is_ours(h.get("command"), "hook")]) for g in hooks.get("PermissionRequest", [])]
+    asks = [g for g in asks if g["hooks"]]
+    if remove:
+        if ours:
+            del cfg["statusLine"]
+    else:
+        if ours or not line:
+            cfg["statusLine"] = {"type": "command", "command": our_line("statusline")}
+        else:
+            print("You already have a status line, so I've left it alone. Usage bars will stay empty.")
+        asks.append({"hooks": [{"type": "command", "command": our_line("hook"), "timeout": 43200}]})
+    hooks.pop("PermissionRequest", None)
+    if asks:
+        hooks["PermissionRequest"] = asks
+    cfg.pop("hooks", None)
+    if hooks:
+        cfg["hooks"] = hooks
+    target = os.path.realpath(SETTINGS)
+    mode = 0o600
+    if os.path.exists(target):
+        mode = os.stat(target).st_mode & 0o777
+        shutil.copy2(target, target + ".before-wheels")
+    save(target, cfg, mode)
+    print("Removed." if remove else "Done. Usage appears after Claude's next reply, and stuck sessions can be answered from the page.")
+
+
+# ---- web page ----------------------------------------------------------------
+
+class Handler(BaseHTTPRequestHandler):
+    def host(self):
+        return (self.headers.get("Host") or "").rsplit(":", 1)[0].lower()
+
+    def allowed(self):
+        # Only answer to this computer's own names, so other websites can't read it through your browser.
+        if self.host() in ("localhost", "127.0.0.1") or self.host().endswith(".ts.net"):
+            return True
+        self.reply(403, "text/plain", b"Not allowed")
+
+    def do_GET(self):
+        if not self.allowed():
+            return
+        if self.path == "/":
+            return self.reply(200, "text/html; charset=utf-8", PAGE.replace("__PAGE_KEY__", PAGE_KEY).encode())
+        if self.path == "/state":
+            here = self.host() in ("localhost", "127.0.0.1")  # opening a Terminal tab only helps on this computer
+            agents = [dict({k: v for k, v in a.items() if k != "tty"}, canOpen=bool(here and a.get("tty"))) for a in with_asks(STATE["agents"])]
+            body = dict(STATE, agents=agents, now=time.time(), demo=DEMO, usage=load(os.path.join(STORE, "usage.json")))
+            if DEMO:
+                body["usage"] = {"at": time.time(), "five_hour": {"used_percentage": 38, "resets_at": time.time() + 7800},
+                                 "seven_day": {"used_percentage": 41, "resets_at": time.time() + 260_000}}
+            return self.reply(200, "application/json", json.dumps(body).encode())
+        self.reply(404, "text/plain", b"Not found")
+
+    def do_POST(self):
+        if not self.allowed():
+            return
+        key = (self.headers.get("X-Wheels") or "").encode()
+        origin = self.headers.get("Origin")
+        try:
+            size = int(self.headers.get("Content-Length") or 0)
+            if not 0 < size < 200_000:
+                raise ValueError
+            body = json.loads(self.rfile.read(size))
+            if self.path == "/ask" and not origin and hmac.compare_digest(key, load(TOKEN, "").encode() or b"-"):
+                return self.reply(200, "application/json", json.dumps(offer(body)).encode())
+            same = (origin or "").split("://")[-1].lower() == (self.headers.get("Host") or "").lower()
+            if self.path in ("/answer", "/open") and same and hmac.compare_digest(key, PAGE_KEY.encode()):
+                if self.path == "/open" and self.host() not in ("localhost", "127.0.0.1"):
+                    problem = "That only works on the computer itself."
+                else:
+                    problem = answer(body) if self.path == "/answer" else open_chat(body.get("id"))
+                return self.reply(200, "application/json", json.dumps({"problem": problem}).encode())
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return self.reply(400, "text/plain", b"Bad request")
+        self.reply(403, "text/plain", b"Not allowed")
+
+    def reply(self, code, kind, body):
+        self.send_response(code)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+
+PAGE = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Agent wheels</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#86d3c4" media="(prefers-color-scheme:light)"><meta name="theme-color" content="#0b3431" media="(prefers-color-scheme:dark)">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Condensed:wght@400;500;600;700&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#86d3c4,#0b3431);--zone:light-dark(#a5e0d4,#12443f);--ink:light-dark(#0c1f1e,#e4f7f2);--hub:light-dark(#0c1f1e,#86d3c4);--rim:light-dark(#fff,#d9f3ec);--chain:light-dark(#2d6a61,#4f9c90);--off:light-dark(#4f9a8d,#3d7d74);--tire:light-dark(#0c1f1e,#031514);--tok:#ffd83d;--red:#d3201a;--card:light-dark(#fff,#062321);--btn:light-dark(#0c1f1e,#e4f7f2);--btnt:light-dark(#fff,#0b3431)}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;min-height:100dvh;display:flex;flex-direction:column;overflow-x:clip;background:var(--bg);color:var(--ink);font:16px/1.4 "IBM Plex Sans Condensed","Arial Narrow",sans-serif;padding:env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left)}
+header{display:flex;flex-wrap:wrap;gap:8px 32px;align-items:end;justify-content:space-between;padding:20px max(16px,3vw) 0;position:relative;z-index:1}
+h1{margin:0;font-size:clamp(32px,4.4vw,50px);line-height:1.05;letter-spacing:-.01em}header p{margin:4px 0 0}
+#use{width:300px;max-width:100%;font-size:15px}#use i,.cx i{display:block;height:8px;margin:5px 0 8px;border-radius:4px;background:var(--zone);overflow:hidden}
+#use b,.cx b{display:block;height:100%;background:var(--ink)}#use small{font-size:14px}
+main{flex:1 0 auto;min-height:440px;position:relative;overflow:clip}
+#svg{position:absolute;inset:0;width:100%;height:100%;user-select:none;-webkit-user-select:none}
+.w,#you{cursor:pointer;outline:none}.halo{fill:none;stroke:var(--ink);stroke-width:3;opacity:0;transition:opacity .15s}
+.w:hover .halo,.w:focus-visible .halo,.w.on .halo,#you:hover .halo{opacity:1}
+.zone{fill:var(--zone)}.disc{fill:transparent;transition:fill .4s}.tire{fill:none;stroke:var(--tire);transition:stroke .4s}.tok{fill:none;stroke:var(--tok)}
+.rim,.sp{fill:none;stroke:var(--rim);transition:stroke .4s}.hub{fill:var(--hub);transition:fill .4s}.val{stroke:var(--hub);stroke-linecap:round}
+.need .disc{fill:var(--red)}.need .rim,.need .sp{stroke:#fff}.need .hub{fill:#fff}.need .st{font-weight:600}
+.idle .tire,.idle .rim,.idle .sp,.idle .val{stroke:var(--off)}.idle .hub{fill:var(--off)}
+.bg,.bn{display:none}.back .bg,.back .bn{display:block}.bgo{fill:var(--zone)}.bgc{fill:none;stroke:var(--ink);stroke-width:3.5}.bgt{stroke:var(--ink);stroke-width:3.5}.bgr{animation:cog 5s linear infinite}@keyframes cog{to{transform:rotate(360deg)}}
+.belt{fill:none;stroke:var(--chain);stroke-width:4;stroke-dasharray:6 4}
+text{fill:var(--ink);text-anchor:middle;paint-order:stroke;stroke:var(--zone);stroke-width:7px;stroke-linejoin:round}.nm{font-weight:600}.hp .nm{font-weight:400}#you text{stroke:var(--bg)}
+#none{position:absolute;inset:auto 16px 32px;margin:0;text-align:center;font-size:18px}
+button{font:600 16px/1.2 "IBM Plex Sans Condensed","Arial Narrow",sans-serif;min-height:44px;padding:0 18px;border:0;border-radius:22px;background:var(--btn);color:var(--btnt);cursor:pointer;transition:transform .12s}
+button:hover{transform:translateY(-1px)}button:active{transform:scale(.97)}button:focus-visible{outline:3px solid var(--red);outline-offset:2px}
+#card{position:absolute;z-index:3;width:290px;max-width:calc(100% - 24px);background:var(--card);border-radius:12px;padding:16px;box-shadow:0 10px 30px #06232155;visibility:hidden;opacity:0;transition:opacity .12s}
+#card.show{visibility:visible;opacity:1}#card{outline:none;max-height:calc(100dvh - 24px);overflow:auto}#card.sheet{position:fixed;left:12px;right:12px;width:auto;max-width:none;touch-action:none}
+#card h2{margin:0;padding-right:36px;font-size:21px;line-height:1.15;overflow-wrap:anywhere}#card p{margin:6px 0 12px}#card .s{margin:2px 0 0;font-weight:600}#card .s.need{color:light-dark(#c01c16,#ff8d85)}
+#card.wide{width:340px}#act:not(:empty){margin-top:14px}#card h3{margin:0 0 8px;font-size:15px;line-height:1.3;font-weight:600;overflow-wrap:anywhere}
+.opts{display:grid;gap:6px}#card .o{background:var(--zone);color:var(--ink);text-align:start;border-radius:8px;padding:10px 12px;font-weight:500;line-height:1.25;overflow-wrap:anywhere}#card .o small{display:block;font-size:14px;font-weight:400;opacity:.85}#card .o:hover,#card .o[aria-pressed=true]{background:var(--btn);color:var(--btnt)}
+#act pre{margin:0 0 10px;padding:10px 12px;max-height:180px;overflow:auto;background:var(--zone);border-radius:8px;font:14px/1.4 ui-monospace,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:6px}.two button,.own button,.full{border-radius:8px}.full{width:100%;margin-top:8px}.own{display:flex;gap:6px;margin-top:8px}.own input{flex:1;height:44px;padding:0 12px;border:2px solid var(--off);border-radius:8px;background:transparent;color:var(--ink);font:16px "IBM Plex Sans Condensed","Arial Narrow",sans-serif}.own input:focus{outline:0;border-color:var(--ink)}.own button{padding:0 14px}
+#card .q{background:none;color:var(--ink);padding:0;margin-top:4px;text-decoration:underline;text-underline-offset:3px}#card #say{margin:10px 0 0;font-weight:600}
+#card .cx{margin:0;font-size:15px}.cx i{background:var(--tire);margin-bottom:0}.cx b{background:var(--tok)}
+#shut{position:absolute;top:6px;right:6px;width:44px;padding:0;background:none}#shut svg{display:block;width:24px;margin:auto;fill:none;stroke:var(--ink);stroke-width:2.5;stroke-linecap:round}
+footer{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px 36px;padding:16px max(16px,3vw) calc(20px + env(safe-area-inset-bottom));background:var(--zone);position:relative;z-index:1}
+#hold{width:100%;min-height:60px;border-radius:30px;font-size:20px;background:var(--red);color:#fff}#hold:focus-visible{outline-color:var(--ink)}#hold:disabled{background:var(--off);transform:none;cursor:default}
+.go p{margin:10px 0 6px}footer small{display:block;font-size:14px}.key{display:inline-block;width:22px;height:22px;vertical-align:-6px;margin-right:6px}
+footer h2{margin:0 0 4px;font-size:17px}footer h2 span{font-weight:400}footer ul{list-style:none;margin:0;padding:0}footer li{display:flex;align-items:center;gap:6px;min-height:44px}footer li span{flex:1;line-height:1.2;overflow-wrap:anywhere}
+footer li button{padding:0 10px;font-size:15px;background:none;color:var(--ink);text-decoration:underline;text-underline-offset:3px}.no{opacity:.8}
+[hidden]{display:none!important}
+@media(max-width:640px){footer{grid-template-columns:minmax(0,1fr)}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+</style></head><body>
+<header><div><h1 id="sum">Agent wheels</h1><p id="sub" role="status">Connecting&hellip;</p></div><div id="use"></div></header>
+<main id="stage"><svg id="svg" aria-label="Your Claude sessions, drawn as wheels driven by your pedals"></svg><p id="none" hidden>No Claude sessions are open on this computer. Start one and its wheel appears here.</p>
+<div id="card" tabindex="-1" role="dialog" aria-label="Wheel details"><button id="shut" aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6L18 18M18 6L6 18"/></svg></button><h2 id="cn"></h2><p class="s" id="cs"></p><p id="cd"></p><div class="cx" id="cx"><span id="ct"></span><i><b id="cb"></b></i></div><div id="act"></div><p id="say" role="status" hidden></p></div></main>
+<footer><div class="go"><button id="hold" disabled>Pedal</button><p id="nx"></p><small><svg class="key" viewBox="0 0 24 24" aria-hidden="true"><circle class="tire" cx="12" cy="12" r="9" stroke-width="6"/><circle class="tok" cx="12" cy="12" r="9" stroke-width="3.6" pathLength="100" stroke-dasharray="60 200" transform="rotate(-90 12 12)"/></svg>Yellow line: how full that agent's memory is.</small></div>
+<section><h2>Finished, check these <span id="on"></span></h2><ul id="o"></ul></section></footer>
+<script>
+{
+const $=i=>document.getElementById(i),svg=$('svg'),stage=$('stage'),card=$('card'),still=matchMedia('(prefers-reduced-motion:reduce)').matches;
+// leads = sessions, each with its helpers in .hs. all = every wheel. Wheels keep their object between updates, so they keep turning.
+const you={x:0,y:0,a:.6,v:0};let leads=[],all=[],nodes=new Map(),shape=null,tall=false,ready=false,online=false,now=0,turn=0,open=null,pinned=false,timer,listed='',drawn='',pick=null,sent='';const KEY='__PAGE_KEY__';
+const WAIT={'permission prompt':'Needs your OK','input needed':'Question for you'};
+const span=s=>{const m=Math.max(1,Math.round(s/60));return m<60?m+'m':m<1440?`${Math.floor(m/60)}h ${m%60}m`:`${Math.floor(m/1440)}d ${Math.floor(m%1440/60)}h`};
+const behind=a=>{const n=a.background?.count;return n>1?`${n} commands are`:'A command is'};
+const look=a=>a.helper?{k:'go',s:'Helping',d:`Working for ${a.p.name}.`}:{
+ working:{k:'go',s:'Working',d:'Busy right now. It will stop when it finishes or needs you.'},
+ needs:{k:'need',s:WAIT[a.waitingFor]||'Needs you',d:a.ask?(a.ask.kind==='question'?'Stopped until you answer. Pick a reply and the wheel turns.':'Stopped until you say yes or no.'):'Stopped until you answer. Reply in that session, or from the Claude app if Remote Control is on.'},
+ failed:{k:'need',s:'Failed',d:'It hit an error and stopped. Open that session to see what happened.'},
+ done:{k:'idle',s:'Finished',d:'The job is done and ready to check.'},
+ stopped:{k:'idle',s:'Stopped',d:'This session was stopped.'},
+ background:{k:'idle',s:'Your turn',d:`Finished its last reply. ${behind(a)} still running in the background${a.background?.seconds?', going for '+span(a.background.seconds):''}.`},
+ idle:{k:'idle',s:'Your turn',d:'Finished its last reply and has nothing to do until you send something.'}}[a.status];
+const fmt=n=>n>=1e6?(n/1e6).toFixed(1).replace('.0','')+'M':Math.round(n/1000)+'k',pct=a=>a.tokens==null?0:Math.min(100,a.tokens/a.context*100);
+const cut=(t,n)=>t.length>n?t.slice(0,n-1).trim()+'\u2026':t,put=(e,t)=>{if(e.textContent!==t)e.textContent=t};
+const xy=(r,t)=>(r*Math.cos(t)).toFixed(1)+' '+(r*Math.sin(t)).toFixed(1),ring=(n,f)=>Array.from({length:n},(_,i)=>f(i,i*2*Math.PI/n)).join('');
+
+function belt(p,q,id){const d=Math.hypot(q.x-p.x,q.y-p.y),R=p===you?(tall?24:36):p.r*.24,s=q.r*.24,b=Math.asin((R-s)/d),t=Math.atan2(q.y-p.y,q.x-p.x),u=t+Math.PI/2-b,k=t-Math.PI/2+b,P=(c,r,g)=>(c.x+r*Math.cos(g)).toFixed(1)+' '+(c.y+r*Math.sin(g)).toFixed(1);
+ return `<path class="belt" data-i="${id}" d="M${P(p,R,k)}L${P(q,s,k)}A${s} ${s} 0 0 1 ${P(q,s,u)}L${P(p,R,u)}"/>`}
+function wheel(a,i){const r=a.r,w=Math.max(r*.17,6.5),q=r-w/2;
+ return `<g class="w" data-i="${i}" tabindex="0" role="button" transform="translate(${a.x} ${a.y})"><circle class="halo" r="${r+6}"/><circle class="disc" r="${r-w*.5}"/><circle class="tire" r="${q}" stroke-width="${w}"/><g class="rot"><circle class="rim" r="${r-w*1.35}" stroke-width="${w*.45}"/><path class="sp" stroke-width="${r*.028}" d="${ring(14,(j,t)=>`M${xy(r*.16,t+(j%2?.9:-.9))}L${xy(r-w*1.4,t)}`)}"/><path class="val" stroke-width="${r*.12}" d="M${r*.52} 0H${r*.66}"/></g><circle class="tok" r="${q}" stroke-width="${w*.6}" pathLength="100" stroke-dasharray="0 200" transform="rotate(-90)"/><circle class="hub" r="${r*.17}"/><g class="bg" transform="translate(${r*.74} ${r*.74})"><circle class="bgo" r="13"/><g class="bgr"><circle class="bgc" r="7"/>${ring(8,(j,t)=>`<path class="bgt" d="M${xy(6.5,t)}L${xy(10,t)}"/>`)}</g></g><text class="nm"></text><text class="st"></text><text class="bn"></text></g>`}
+function crank(){const r=tall?44:66,l=r*1.32;
+ return `<g id="you"><circle class="halo" r="${l+18}"/><circle r="${l+14}" fill="transparent"/><g id="cr"><circle r="${r}" fill="var(--red)"/><circle r="${r}" fill="none" stroke="var(--red)" stroke-width="10" stroke-dasharray="${r*2*Math.PI/56}"/>${ring(5,(i,t)=>{const [p,q]=xy(r*.62,t).split(' ');return `<circle cx="${p}" cy="${q}" r="${r*.2}" fill="var(--bg)"/>`})}<path d="M${-l} 0H${l}" stroke="var(--hub)" stroke-width="${r*.2}" stroke-linecap="round"/><circle r="${r*.17}" fill="var(--rim)"/></g>${[1,-1].map(s=>`<g class="ped" data-s="${s*l}"><rect x="${-r*.36}" y="${-r*.11}" width="${r*.72}" height="${r*.22}" rx="4" fill="var(--rim)" stroke="var(--hub)" stroke-width="3"/></g>`).join('')}<text class="nm" id="yn">You</text></g>`}
+
+// Pedal in the middle at 0,0. Wide: sessions sit on an oval that grows until nothing touches. Tall: rows above and below.
+function arrange(){
+ for(const a of leads){a.r=tall?46:58;a.z=a.hs.length?(tall?142:222):(tall?98:122)}
+ const n=leads.length;
+ if(tall){const rows=[];for(const a of leads){const l=rows.at(-1);if(!a.hs.length&&n>2&&l?.length===1&&!l[0].hs.length)l.push(a);else rows.push([a])}
+  const top=Math.floor(rows.length/2),lay=(list,s)=>{let y=s<0?-84:98;for(const row of list){const z=Math.max(...row.map(a=>a.z));y+=s*z;row.forEach((a,j)=>{a.x=row.length>1?(j?109:-109):0;a.y=y});y+=s*(z+6)}};
+  lay(rows.slice(0,top).reverse(),-1);lay(rows.slice(top),1)}
+ else for(let s=170;s<3000;s+=10){const from=n===1?0:n>2&&n%2===0?Math.PI*(1+1/n):Math.PI;
+  leads.forEach((a,i)=>{const t=from+i*2*Math.PI/n;a.x=s*1.5*Math.cos(t);a.y=s*.85*Math.sin(t)});
+  if(leads.every((a,i)=>Math.hypot(a.x,a.y)>a.z+106&&leads.every((b,j)=>j<=i||Math.hypot(a.x-b.x,a.y-b.y)>a.z+b.z+8)))break}
+ // Helpers fan out around their session, clear of its label underneath and of the chain to the pedal.
+ const off=(t,u)=>Math.abs(Math.atan2(Math.sin(t-u),Math.cos(t-u)));
+ for(const a of leads){const m=a.hs.length,back=Math.atan2(-a.y,-a.x),D=tall?100:166,free=Array.from({length:120},(_,i)=>Math.PI/2+i*Math.PI/60).filter(t=>off(t,Math.PI/2)>.85&&off(t,back)>.5);
+  a.hs.forEach((h,j)=>{const t=free[Math.floor((j+.5)/m*free.length)];h.r=tall?25:34;h.x=a.x+D*Math.cos(t);h.y=a.y+D*Math.sin(t)})}}
+
+function build(){const w=stage.clientWidth;if(!w)return;tall=w<700;arrange();
+ const c=tall?84:112,box=[-c,-c,c,c+8];for(const a of leads){box[0]=Math.min(box[0],a.x-a.z);box[1]=Math.min(box[1],a.y+14-a.z);box[2]=Math.max(box[2],a.x+a.z);box[3]=Math.max(box[3],a.y+14+a.z)}
+ const W=box[2]-box[0]+20,H=box[3]-box[1]+20,wide=Math.min(w/(tall?Math.max(W,430):W),1.15);
+ stage.style.minHeight='';const least=H*(tall?wide:Math.min(wide,.62));if(least>stage.clientHeight)stage.style.minHeight=Math.ceil(least)+'px';
+ const h=stage.clientHeight,k=Math.min(wide,h/H),vw=w/k,vh=h/k;
+ svg.setAttribute('viewBox',`${(box[0]+box[2]-vw)/2} ${(box[1]+box[3]-vh)/2} ${vw} ${vh}`);
+ svg.innerHTML=leads.map(a=>`<circle class="zone" cx="${a.x}" cy="${a.y+14}" r="${a.z}"/>`).join('')+all.map((a,i)=>belt(a.p||you,a,i)).join('')+all.map(wheel).join('')+crank();
+ const f=16/k,g=14/k;
+ for(const e of svg.querySelectorAll('.w')){const a=all[e.dataset.i];a.el=e;a.rot=e.querySelector('.rot');
+  [['.nm',f,1.15*f],['.st',g,1.15*f+1.2*g],['.bn',g,1.15*f+2.4*g]].forEach(([q,size,dy])=>{const t=e.querySelector(q);t.style.fontSize=(a.helper?g:size)+'px';t.setAttribute('y',a.r+dy)})}
+ svg.querySelectorAll('.belt').forEach(b=>all[b.dataset.i].belt=b);
+ $('yn').style.fontSize=f*1.1+'px';$('yn').setAttribute('y',(tall?70:100)+f);
+ ready=true;paint();if(open){fill();place()}}
+
+function paint(){if(!ready)return;
+ for(const a of all){const s=look(a),e=a.el,bn=a.status==='background'?`${a.background?.count||1} in background`:'';
+  e.setAttribute('class','w '+s.k+(a.helper?' hp':'')+(bn?' back':'')+(open===a?' on':''));
+  put(e.querySelector('.nm'),cut(a.name,a.helper?(tall?10:13):21));put(e.querySelector('.st'),a.helper?'':s.s);put(e.querySelector('.bn'),bn);
+  e.setAttribute('aria-label',`${a.name}, ${s.s}${bn?', '+bn:''}`);e.querySelector('.tok').setAttribute('stroke-dasharray',pct(a)+' 200')}
+ const n=leads.length;put($('sum'),n?`${n} session${n>1?'s':''} on the go`:'Nothing running');$('none').hidden=n>0||!online;
+ const N=nextUp();put($('hold'),N.l);put($('nx'),N.d);$('hold').disabled=!N.f;lists()}
+
+// One pedal = the next useful thing: a stuck session first, then finished work to check.
+const stuck=()=>leads.filter(a=>look(a).k==='need'),finished=()=>leads.filter(a=>look(a).k==='idle').sort((a,b)=>(b.since||0)-(a.since||0));
+function nextUp(){const pick=l=>l[turn%l.length],need=stuck(),fin=finished();
+ if(!online)return{l:'Not connected',d:''};
+ if(need.length){const a=pick(need);return{l:'Pedal: answer '+cut(a.name,24),d:look(a).s+(a.ask?'. Pick a reply and the wheel turns.':'. Open it to see what it needs.'),f:()=>see(a)}}
+ if(fin.length){const a=pick(fin);return{l:'Pedal: check '+cut(a.name,24),d:'Nothing is stuck. This one is waiting for its next message.',f:()=>see(a)}}
+ return leads.length?{l:'Everyone is busy',d:'Nothing needs you. Go and get a coffee.'}:{l:'Nothing to pedal',d:'Start a Claude session and its wheel appears here.'}}
+function push(){const N=nextUp();if(!N.f)return;turn++;you.v=5;N.f();paint()}
+const ago=a=>a.since?`${look(a).s}, ${span(now-a.since/1000)} ago`:look(a).s;
+function lists(){const l=finished(),key=l.map(a=>a.id+a.name+ago(a)).join()+online;if(key===listed)return;listed=key;$('on').textContent=l.length||'';
+ const had=document.activeElement?.dataset?.id;
+ $('o').replaceChildren(...(l.length?l.map(a=>{const li=document.createElement('li'),n=document.createElement('span'),s=document.createElement('small'),b=document.createElement('button');n.textContent=a.name;s.textContent=ago(a);n.append(s);b.textContent='Show';b.dataset.id=a.id;b.setAttribute('aria-label','Show '+a.name);b.onclick=()=>see(nodes.get(a.id));li.append(n,b);return li}):[Object.assign(document.createElement('li'),{className:'no',textContent:'Nothing waiting to be checked.'})]));
+ if(had)[...$('o').querySelectorAll('button')].find(b=>b.dataset.id===had)?.focus()}
+
+function usage(u){const e=$('use');e.replaceChildren();
+ const line=(tag,t)=>{const n=document.createElement(tag);n.textContent=t;e.append(n);return n};
+ if(!u)return void line('small','Plan usage not connected yet. Run the setup step to see it.');
+ for(const [k,n] of [['five_hour','5-hour limit'],['seven_day','Weekly limit']]){const l=u[k];if(!l)continue;
+  const past=l.resets_at&&l.resets_at<=now;line('span',past?`${n}: has reset since the last update`:`${n}: ${Math.round(100-l.used_percentage)}% left${l.resets_at?', resets in '+span(l.resets_at-now):''}`);
+  const b=document.createElement('b');b.style.width=(past?0:l.used_percentage)+'%';line('i','').append(b)}
+ line('small',now-u.at<90?'Updated just now':`Updated ${span(now-u.at)} ago`)}
+
+function fill(){const a=open,s=look(a),more=a.hs?.length<a.helpers?.length?` ${a.helpers.length-a.hs.length} more helpers are not drawn.`:'';
+ put($('cn'),a.name);put($('cs'),s.s);$('cs').className='s '+s.k;put($('cd'),s.d+more+(a.folder?` Folder: ${a.folder}.`:''));
+ $('cx').hidden=a.tokens==null;if(a.tokens!=null)put($('ct'),`${fmt(a.tokens)} of ${a.contextKnown?'':'about '}${fmt(a.context)} tokens in memory${pct(a)>85?', nearly full':''}`);$('cb').style.width=pct(a)+'%';actions(a)}
+const mk=(tag,text,cls,fn)=>{const e=document.createElement(tag);if(text)e.textContent=text;if(cls)e.className=cls;if(fn)e.onclick=fn;return e};
+const tell=t=>{$('say').hidden=!t;put($('say'),t||'')};
+async function post(path,body){try{const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Wheels':KEY},body:JSON.stringify(body)});return r.ok?(await r.json()).problem:'This page is out of date. Refresh it and try again.'}catch(e){return"Can't reach your computer."}}
+async function reply(a,body){const key=a.ask.key;if(sent===key)return;sent=key;$('act').querySelectorAll('button,input').forEach(e=>e.disabled=true);
+ const bad=await post('answer',{key,...body});if(bad){sent='';drawn='';if(open===a){fill();tell(bad)}return}
+ you.v=5;a.v=Math.max(a.v,.4);if(open!==a)return;if(card.classList.contains('sheet'))return hide();tell('Sent. The wheel turns in a moment.')}
+function own(label,button,fn){const f=mk('form','','own'),i=mk('input');i.placeholder=label;i.setAttribute('aria-label',label);i.autocomplete='off';f.append(i,mk('button',button));f.onsubmit=e=>{e.preventDefault();const t=i.value.trim();if(t)fn(t)};return f}
+// Redrawn only when what it offers changes, so typing in it is never interrupted.
+function actions(a){const k=a.ask,step=k&&pick?.key===k.key?pick.at:0,key=[a.id,k?.key,step,a.canOpen,look(a).k].join();card.classList.toggle('wide',!!k);if(key===drawn)return;drawn=key;
+ const box=$('act');box.replaceChildren();if(!k||sent!==k.key)tell('');
+ const chat=()=>mk('button','Open chat',k?'q':'full',async()=>tell(await post('open',{id:a.id})));
+ if(k?.kind==='question'){if(pick?.key!==k.key)pick={key:k.key,at:0,answers:{}};const q=k.questions[pick.at],n=k.questions.length;
+  const next=t=>{pick.answers[q.question]=t;if(pick.at+1<n){pick.at++;fill();place()}else reply(a,{answers:pick.answers})};
+  box.append(mk('h3',(n>1?`${pick.at+1} of ${n}. `:'')+q.question));const l=mk('div','','opts');
+  for(const o of q.options){const b=mk('button',o.label,'o');if(o.description)b.append(mk('small',o.description));b.dataset.label=o.label;if(q.multi)b.setAttribute('aria-pressed','false');b.onclick=()=>q.multi?b.setAttribute('aria-pressed',b.getAttribute('aria-pressed')!=='true'):next(o.label);l.append(b)}box.append(l);
+  if(q.multi)box.append(mk('button','Send these','full',()=>{const t=[...l.querySelectorAll('[aria-pressed=true]')].map(b=>b.dataset.label).join(', ');t?next(t):tell('Pick at least one.')}));
+  box.append(own('Or type your own','Send',next))}
+ else if(k){box.append(mk('h3',`It wants to use ${k.tool}:`),mk('pre',k.detail));
+  if(k.cut)box.append(mk('p','This is too long to show in full, so open the chat to allow it.'));const l=mk('div','','two');
+  if(!k.cut)l.append(mk('button','Allow once','',()=>reply(a,{allow:true})));l.append(mk('button',"Don't allow",'o',()=>reply(a,{allow:false})));box.append(l)}
+ if(a.canOpen&&!a.helper&&(k||look(a).k!=='go'))box.append(chat())}
+function place(){const e=open.el.querySelector('.disc').getBoundingClientRect(),m=stage.getBoundingClientRect(),sheet=m.width<600;card.classList.toggle('sheet',sheet);
+ if(sheet){card.style.cssText=e.top+e.height/2>innerHeight*.55?'top:12px;bottom:auto':'top:auto;bottom:12px';return}
+ card.style.bottom='auto';const w=card.offsetWidth,h=card.offsetHeight;let x=e.right-m.left+14,y=e.top-m.top+e.height/2-h/2;
+ if(x+w>m.width-12)x=e.left-m.left-w-14;
+ if(x<12){x=Math.min(Math.max(12,e.left-m.left+e.width/2-w/2),m.width-w-12);y=e.bottom-m.top+8;if(y+h>m.height-8)y=e.top-m.top-h-8}
+ card.style.left=x+'px';card.style.top=Math.max(8,Math.min(y,m.height-h-8))+'px'}
+function show(a){clearTimeout(timer);if(open===a)return;hide();open=a;a.el.classList.add('on');fill();place();card.classList.add('show')}
+function hide(){clearTimeout(timer);open?.el?.classList.remove('on');open=null;pinned=false;drawn='';pick=null;tell('');card.classList.remove('show')}
+function see(a){if(!a)return;a.el.scrollIntoView({block:'nearest',behavior:'instant'});show(a);place();pinned=true;card.focus({preventScroll:true})}
+const later=()=>{clearTimeout(timer);if(!pinned)timer=setTimeout(hide,260)},hit=e=>all[e.target.closest?.('.w')?.dataset.i];
+const shut=()=>{const g=open?.el;hide();g?.focus({preventScroll:true})};
+svg.addEventListener('pointerover',e=>{const a=hit(e);if(e.pointerType==='mouse'&&a&&!pinned)show(a)});
+svg.addEventListener('pointerout',e=>{if(e.pointerType==='mouse'&&hit(e)&&!e.relatedTarget?.closest?.('.w.on'))later()});
+card.addEventListener('pointerenter',()=>clearTimeout(timer));card.addEventListener('pointerleave',e=>{if(e.pointerType==='mouse')later()});
+svg.addEventListener('click',e=>{if(e.target.closest('#you'))return push();const a=hit(e);if(!a)return hide();show(a);pinned=true});
+svg.addEventListener('keydown',e=>{const a=hit(e);if(a&&(e.key==='Enter'||e.key===' ')){e.preventDefault();show(a);pinned=true;$('shut').focus()}});
+$('shut').onclick=shut;$('hold').onclick=push;
+document.addEventListener('click',e=>{if(open&&card.classList.contains('sheet')&&!e.composedPath().some(n=>n===card||n.id==='you'||n.tagName==='BUTTON'||n.classList?.contains('w')))hide()});
+addEventListener('keydown',e=>{if(e.key==='Escape'&&open)shut();if(e.code==='Space'&&!e.target.closest?.('.w,button,input,a')){e.preventDefault();if(!e.repeat)push()}});
+let ty=0;card.addEventListener('touchstart',e=>ty=e.touches[0].clientY,{passive:true});card.addEventListener('touchend',e=>{if(card.classList.contains('sheet')&&!e.target.closest('input,pre')&&Math.abs(e.changedTouches[0].clientY-ty)>50){e.preventDefault();hide()}});
+
+function sync(list){const next=new Map(),keep=d=>{const a=Object.assign(nodes.get(d.id)||{a:Math.random()*6,v:0},{ask:null},d);next.set(d.id,a);return a};
+ leads=list.map(keep);for(const a of leads)a.hs=a.helpers.slice(0,5).map(h=>Object.assign(keep(h),{helper:1,p:a,context:200000}));
+ nodes=next;all=[...next.values()];if(open&&!next.has(open.id))hide()}
+async function load(){
+ try{const r=await fetch('state',{signal:AbortSignal.timeout(8000)});if(!r.ok)throw 0;const d=await r.json();online=!d.error&&d.at>0;now=d.now;sync(d.agents);
+  const s=all.map(a=>a.id+(a.p?.id||'')).join();if(s!==shape){shape=s;build()}else paint();
+  if(open){fill();place()}usage(d.usage);if(d.demo)put($('use').lastChild,'Demo with made-up sessions');const n=stuck().length;
+  put($('sub'),d.error?`Can't read your sessions: ${d.error}`:!online?'Looking for your sessions\u2026':n?`${n} ${n>1?'wheels need':'wheel needs'} you.`:leads.length?'Nothing is stuck.':'')
+ }catch(e){online=false;paint();put($('sub'),"Can't reach your computer. It may be asleep, or wheels.py isn't running.")}
+ setTimeout(load,document.hidden?15000:online?3000:1000)}
+let last=performance.now();
+requestAnimationFrame(function tick(t){const d=Math.min(.05,Math.max(0,(t-last)/1000));last=t;requestAnimationFrame(tick);if(!ready)return;let any=0;
+ for(const a of all){const to=online&&look(a).k==='go'?1:0;any=Math.max(any,to);a.v+=(to-a.v)*Math.min(1,d*(to?1:.6));if(!still)a.a+=a.v*4*d}
+ you.v+=((any?.8:0)-you.v)*Math.min(1,d*1.5);if(!still)you.a+=you.v*d;
+ for(const a of all){a.rot.setAttribute('transform',`rotate(${(a.a*57.296%360).toFixed(1)})`);a.belt.setAttribute('stroke-dashoffset',(-(a.p||you).a*22%1000).toFixed(1))}
+ $('cr').setAttribute('transform',`rotate(${you.a*57.296})`);svg.querySelectorAll('.ped').forEach(p=>p.setAttribute('transform',`translate(${p.dataset.s*Math.cos(you.a)} ${p.dataset.s*Math.sin(you.a)})`))});
+new ResizeObserver(()=>requestAnimationFrame(build)).observe(stage);load();
+}
+</script></body></html>"""
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
+    if cmd == "statusline":
+        return statusline()
+    if cmd == "hook":
+        try:
+            return hook()
+        except Exception:
+            return  # never get in the way of Claude Code's own prompt
+    if cmd in ("setup", "unsetup"):
+        return setup(remove=cmd == "unsetup")
+    if cmd not in ("run", "demo"):
+        sys.exit(__doc__)
+    global DEMO
+    DEMO = cmd == "demo"
+    if not DEMO:
+        claude_bin()
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    except OSError as e:
+        if e.errno != errno.EADDRINUSE:
+            raise
+        sys.exit(f"Port {PORT} is already in use. Wheels may already be running: try http://localhost:{PORT}\n"
+                 f"To use another port: WHEELS_PORT={PORT + 1} python3 wheels.py")
+    if not DEMO and not load(TOKEN):
+        save(TOKEN, secrets.token_hex(16))
+    threading.Thread(target=demo if DEMO else poll, daemon=True).start()
+    print(f"Wheels are at http://localhost:{PORT}  (Ctrl+C to stop)")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
