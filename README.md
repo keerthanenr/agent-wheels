@@ -114,6 +114,7 @@ Install [Tailscale](https://tailscale.com) on both, run `tailscale serve --bg 87
 - Tested on macOS with Claude Code 2.1.358. An earlier, view-only version ran on Linux.
 - Open chat only works with Apple's Terminal app.
 - Codex approvals and phone access are new and lightly tested.
+- Connecting a Grok Bot is brand new. It's been tested with a stand-in bot and the official MCP clients, not yet with a real bot or a live Cloudflare server.
 - Apart from Grok Bots, it only sees sessions on this computer, not claude.ai chats or cloud sessions.
 - Session status and transcripts aren't a stable format, so a Claude Code update could break parts of it.
 
