@@ -209,6 +209,12 @@ def apps():
     return out
 
 
+def areas(agents):
+    """One area per app on the page: those you have, and any with a wheel."""
+    have = {"grokbot" if a["id"].startswith("bot:") else a["id"] for a in apps()} | {a.get("app") or "claude" for a in agents}
+    return [{"id": i, "name": n} for i, n in (("claude", "Claude Code"), ("codex", "Codex"), ("grokbot", "Grok Bot")) if i in have]
+
+
 # ---- connected Grok Bots ----------------------------------------------------------
 # Jobs and answers go straight from here to the bot's own webhook. Bots can't reach this computer,
 # so they report to RELAY, a small server on your own Cloudflare account, and we collect from it.
@@ -866,7 +872,7 @@ def demo():
                 free[sid] = time.time()
         STATE.update(error=None, at=t, agents=[
             agent("shop", "Checkout rebuild", "shop", state("shop"), 122_000, ("Cart page", "Database", "Tests")),
-            agent("posts", "Next week's posts", "social", "working", 61_000, ("Trends", "Captions")),
+            agent("posts", "Next week's posts", "social", "working", 61_000, ("Trends", "Captions"), app="codex"),
             agent("gym", "Gym routine", "fitness", state("gym"), 18_000),
             dict(agent("bot:Researcher", "Researcher", "", "working" if any(j.get("app") == "bot:Researcher" and t - j["at"] < 40 for j in DEMO_STARTED) else "ready", 0),
                  app="grokbot", tokens=None, since=None),
@@ -1253,7 +1259,7 @@ class Handler(BaseHTTPRequestHandler):
             body = dict(STATE, agents=agents, now=time.time(), demo=DEMO, computer="Mac" if sys.platform == "darwin" else "computer", canStart=here, alerts=alerts_on(), phones=len(load(DEVICES, [])),
                         jobs=[{"id": j["id"], "text": j["text"], "app": j.get("app") or "claude",
                                "place": place_id(j["path"]) if j["path"] else j.get("app"), "folder": place_name(j["path"]) if j["path"] else ""} for j in jobs()],
-                        apps=apps() if here else [],
+                        apps=apps() if here else [], areas=areas(agents),
                         places=[{"id": place_id(p), "name": place_name(p)} for p in places()] if here else [], usage=load(os.path.join(STORE, "usage.json")))
             if DEMO:
                 body["usage"] = {"at": time.time(), "five_hour": {"used_percentage": 38, "resets_at": time.time() + 7800},
@@ -1322,18 +1328,18 @@ PAGE = r"""<!DOCTYPE html>
 <meta name="theme-color" content="#86d3c4" media="(prefers-color-scheme:light)"><meta name="theme-color" content="#0b3431" media="(prefers-color-scheme:dark)">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Condensed:wght@400;500;600;700&display=swap">
 <style>
-:root{color-scheme:light dark;--bg:light-dark(#86d3c4,#0b3431);--zone:light-dark(#a5e0d4,#12443f);--ink:light-dark(#0c1f1e,#e4f7f2);--hub:light-dark(#0c1f1e,#86d3c4);--rim:light-dark(#fff,#d9f3ec);--chain:light-dark(#2d6a61,#4f9c90);--off:light-dark(#4f9a8d,#3d7d74);--tire:light-dark(#0c1f1e,#031514);--tok:#ffd83d;--red:#d3201a;--card:light-dark(#fff,#062321);--btn:light-dark(#0c1f1e,#e4f7f2);--btnt:light-dark(#fff,#0b3431)}
+:root{color-scheme:light dark;--bg:light-dark(#86d3c4,#0b3431);--zone:light-dark(#a5e0d4,#12443f);--sky:light-dark(#d3eef6,#174a5e);--ink:light-dark(#0c1f1e,#e4f7f2);--hub:light-dark(#0c1f1e,#86d3c4);--rim:light-dark(#fff,#d9f3ec);--chain:light-dark(#2d6a61,#4f9c90);--off:light-dark(#4f9a8d,#3d7d74);--tire:light-dark(#0c1f1e,#031514);--tok:#ffd83d;--red:#d3201a;--card:light-dark(#fff,#062321);--btn:light-dark(#0c1f1e,#e4f7f2);--btnt:light-dark(#fff,#0b3431)}
 *{box-sizing:border-box;min-width:0}
 body{margin:0;min-height:100dvh;display:flex;flex-direction:column;overflow-x:clip;background:var(--bg);color:var(--ink);font:16px/1.4 "IBM Plex Sans Condensed","Arial Narrow",sans-serif;padding:env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left)}
 header{display:flex;flex-wrap:wrap;gap:8px 32px;align-items:end;justify-content:space-between;padding:20px max(16px,3vw) 0;position:relative;z-index:1}
 h1{margin:0;font-size:clamp(32px,4.4vw,50px);line-height:1.05;letter-spacing:-.01em}header p{margin:4px 0 0}
 #side{width:300px;max-width:100%}#set{display:flex;flex-wrap:wrap;gap:0 16px}#set button{padding:0;font-size:15px;background:none;color:var(--ink);text-decoration:underline;text-underline-offset:3px}#hs{margin:0;font-size:15px;user-select:text;overflow-wrap:anywhere}#use{font-size:15px}#use i,.cx i{display:block;height:8px;margin:5px 0 8px;border-radius:4px;background:var(--zone);overflow:hidden}
 #use b,.cx b{display:block;height:100%;background:var(--ink)}#use small{font-size:14px}
-main{flex:1 0 auto;min-height:440px;position:relative;overflow:clip}
+main{flex:1 0 auto;min-height:440px;position:relative}
 #svg{position:absolute;inset:0;width:100%;height:100%;user-select:none;-webkit-user-select:none}
 .w,#you{cursor:pointer;outline:none}.halo{fill:none;stroke:var(--ink);stroke-width:3;opacity:0;transition:opacity .15s}
 .w:hover .halo,.w:focus-visible .halo,.w.on .halo,#you:hover .halo{opacity:1}
-.zone{fill:var(--zone)}.disc{fill:transparent;transition:fill .4s}.tire{fill:none;stroke:var(--tire);transition:stroke .4s}.tok{fill:none;stroke:var(--tok)}
+.disc{fill:transparent;transition:fill .4s}.tire{fill:none;stroke:var(--tire);transition:stroke .4s}.tok{fill:none;stroke:var(--tok)}
 .rim,.sp{fill:none;stroke:var(--rim);transition:stroke .4s}.hub{fill:var(--hub);transition:fill .4s}.val{stroke:var(--hub);stroke-linecap:round}
 .need .disc{fill:var(--red)}.need .rim,.need .sp{stroke:#fff}.need .hub{fill:#fff}.need .st{font-weight:600}
 .idle .tire,.idle .rim,.idle .sp,.idle .val{stroke:var(--off)}.idle .hub{fill:var(--off)}
@@ -1358,10 +1364,10 @@ footer{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px 36px;
 .go p{margin:10px 0 6px}footer small{display:block;font-size:14px}.key{display:inline-block;width:22px;height:22px;vertical-align:-6px;margin-right:6px}
 footer h2{margin:0 0 4px;font-size:17px}footer h2 span{font-weight:400}footer ul{list-style:none;margin:0;padding:0}footer li{display:flex;align-items:center;gap:6px;min-height:44px}footer li span{flex:1;line-height:1.2;overflow-wrap:anywhere}
 footer li button{padding:0 10px;font-size:15px;background:none;color:var(--ink);text-decoration:underline;text-underline-offset:3px}.no{opacity:.8}
-[hidden]{display:none!important}.sky{stroke:var(--chain);stroke-width:2;stroke-dasharray:3 8;stroke-linecap:round}
+[hidden]{display:none!important}.up{fill:var(--sky)}.down{fill:var(--zone)}#svg .air text{stroke:var(--sky)}#svg .lab{text-anchor:start}#svg .an{font-weight:700}#svg .cnt{text-anchor:end;stroke:none}#svg .cnt.need{font-weight:700;fill:light-dark(#b01812,#ffb0aa)}.ic{fill:none;stroke:var(--ink);stroke-width:2;stroke-linejoin:round;stroke-linecap:round}.pul{fill:var(--bg);stroke:var(--chain);stroke-width:4}
 #add{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;gap:6px;margin:8px 0}#add input,#add select{height:44px;padding:0 12px;border:2px solid var(--off);border-radius:8px;background:var(--zone);color:var(--ink);font:16px "IBM Plex Sans Condensed","Arial Narrow",sans-serif}#add input{grid-column:1/-1}#add :is(input,select):focus{outline:0;border-color:var(--ink)}#add button{border-radius:8px}#add select[hidden]+button{grid-column:3}#add select:has(+[hidden]){grid-column:1/3}#qs button{padding:0;min-height:0;margin-left:8px;background:none;color:var(--ink);text-decoration:underline;text-underline-offset:3px}#qs{margin:8px 0 0;font-weight:600}#q{max-height:176px;overflow:auto}
 @media(max-width:960px){footer{grid-template-columns:repeat(2,minmax(0,1fr))}.go{grid-column:1/-1}}
-@media(max-width:640px){footer{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:640px){footer{z-index:auto;grid-template-columns:minmax(0,1fr);padding-bottom:calc(92px + env(safe-area-inset-bottom))}#hold{position:fixed;z-index:2;left:12px;bottom:calc(12px + env(safe-area-inset-bottom));width:calc(100% - 24px);box-shadow:0 6px 24px #06232166}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 </style></head><body>
 <header><div><h1 id="sum">Agent wheels</h1><p id="sub" role="status">Connecting&hellip;</p></div><div id="side"><div id="use"></div><div id="set" hidden><button id="al"></button><button id="ph">Connect a phone</button><button id="fg" hidden>Disconnect phones</button></div><p id="hs" role="status" hidden></p></div></header>
@@ -1374,7 +1380,7 @@ footer li button{padding:0 10px;font-size:15px;background:none;color:var(--ink);
 {
 const $=i=>document.getElementById(i),svg=$('svg'),stage=$('stage'),card=$('card'),still=matchMedia('(prefers-reduced-motion:reduce)').matches;
 // leads = sessions, each with its helpers in .hs. all = every wheel. Wheels keep their object between updates, so they keep turning.
-const you={x:0,y:0,a:.6,v:0};let leads=[],all=[],nodes=new Map(),shape=null,tall=false,ready=false,online=false,now=0,turn=0,open=null,pinned=false,timer,listed='',drawn='',pick=null,sent='',queue=[],spots=[],tools=[],tooled='',canStart=false,computer='computer',alerts=true,starting=false,queued='',spotted='';const KEY='__PAGE_KEY__';
+const you={x:0,y:0,a:.6,v:0};let leads=[],all=[],nodes=new Map(),shape=null,tall=false,ready=false,online=false,now=0,turn=0,open=null,pinned=false,timer,listed='',drawn='',pick=null,sent='',queue=[],spots=[],tools=[],tooled='',canStart=false,areas=[],plan=null,zoom=1,computer='computer',alerts=true,starting=false,queued='',spotted='';const KEY='__PAGE_KEY__';
 const WAIT={'permission prompt':'Needs your OK','input needed':'Question for you'};
 const RESTING=new Set(['quiet','ready','offline']),cloud=j=>j.app==='grokbot'||j.app.startsWith('bot:');
 const maker=a=>a.app==='codex'?'Codex':a.app==='grokbot'?'Grok':'Claude',home=a=>a.cloud?'In the cloud':'This '+computer;
@@ -1382,7 +1388,7 @@ const maker=a=>a.app==='codex'?'Codex':a.app==='grokbot'?'Grok':'Claude',home=a=
 const pauses=()=>leads.filter(a=>!a.cloud&&(a.status==='working'||a.status==='background')).length;
 const span=s=>{const m=Math.max(1,Math.round(s/60));return m<60?m+'m':m<1440?`${Math.floor(m/60)}h ${m%60}m`:`${Math.floor(m/1440)}d ${Math.floor(m%1440/60)}h`};
 const behind=a=>{const n=a.background?.count;return n>1?`${n} commands are`:'A command is'};
-const look=a=>a.helper?{k:'go',s:'Helping',d:`Working for ${a.p.name}.`}:{
+const look=a=>a.status==='needs'&&!a.ask&&Date.now()-a.told<8000?{k:'idle',s:'Answer sent',d:'The wheel turns in a moment.'}:a.helper?{k:'go',s:'Helping',d:`Working for ${a.p.name}.`}:{
  working:{k:'go',s:'Working',d:'Busy right now. It will stop when it finishes or needs you.'},
  needs:{k:'need',s:WAIT[a.waitingFor]||'Needs you',d:a.app==='grokbot'&&!a.ask?'It needs your approval inside Grok Bot. Open the app to give it.':a.app==='codex'?'Codex stopped to ask your permission. Open the chat to answer it.':a.ask?(a.ask.kind==='question'?'Stopped until you answer. Pick a reply and the wheel turns.':'Stopped until you say yes or no.'):'Stopped until you answer. Reply in that session, or from the Claude app if Remote Control is on.'},
  failed:{k:'need',s:'Failed',d:'It hit an error and stopped. Open that session to see what happened.'},
@@ -1400,48 +1406,62 @@ const fmt=n=>n>=1e6?(n/1e6).toFixed(1).replace('.0','')+'M':Math.round(n/1000)+'
 const cut=(t,n)=>t.length>n?t.slice(0,n-1).trim()+'\u2026':t,put=(e,t)=>{if(e.textContent!==t)e.textContent=t};
 const xy=(r,t)=>(r*Math.cos(t)).toFixed(1)+' '+(r*Math.sin(t)).toFixed(1),ring=(n,f)=>Array.from({length:n},(_,i)=>f(i,i*2*Math.PI/n)).join('');
 
-function belt(p,q,id){const d=Math.hypot(q.x-p.x,q.y-p.y),R=p===you?(tall?24:36):p.r*.24,s=q.r*.24,b=Math.asin((R-s)/d),t=Math.atan2(q.y-p.y,q.x-p.x),u=t+Math.PI/2-b,k=t-Math.PI/2+b,P=(c,r,g)=>(c.x+r*Math.cos(g)).toFixed(1)+' '+(c.y+r*Math.sin(g)).toFixed(1);
+function belt(p,q,id){const d=Math.hypot(q.x-p.x,q.y-p.y),R=p===you?(tall?14:9):p.r*.24,s=q.r*.24,b=Math.asin((R-s)/d),t=Math.atan2(q.y-p.y,q.x-p.x),u=t+Math.PI/2-b,k=t-Math.PI/2+b,P=(c,r,g)=>(c.x+r*Math.cos(g)).toFixed(1)+' '+(c.y+r*Math.sin(g)).toFixed(1);
  return `<path class="belt" data-i="${id}" d="M${P(p,R,k)}L${P(q,s,k)}A${s} ${s} 0 0 1 ${P(q,s,u)}L${P(p,R,u)}"/>`}
 function wheel(a,i){const r=a.r,w=Math.max(r*.17,6.5),q=r-w/2;
  return `<g class="w" data-i="${i}" tabindex="0" role="button" transform="translate(${a.x} ${a.y})"><circle class="halo" r="${r+6}"/><circle class="disc" r="${r-w*.5}"/><circle class="tire" r="${q}" stroke-width="${w}"/><g class="rot"><circle class="rim" r="${r-w*1.35}" stroke-width="${w*.45}"/><path class="sp" stroke-width="${r*.028}" d="${ring(14,(j,t)=>`M${xy(r*.16,t+(j%2?.9:-.9))}L${xy(r-w*1.4,t)}`)}"/><path class="val" stroke-width="${r*.12}" d="M${r*.52} 0H${r*.66}"/></g><circle class="tok" r="${q}" stroke-width="${w*.6}" pathLength="100" stroke-dasharray="0 200" transform="rotate(-90)"/><circle class="hub" r="${r*.17}"/><g class="bg" transform="translate(${r*.74} ${r*.74})"><circle class="bgo" r="13"/><g class="bgr"><circle class="bgc" r="7"/>${ring(8,(j,t)=>`<path class="bgt" d="M${xy(6.5,t)}L${xy(10,t)}"/>`)}</g></g><text class="nm"></text><text class="st"></text><text class="bn"></text></g>`}
 function crank(){const r=tall?44:66,l=r*1.32;
  return `<g id="you"><circle class="halo" r="${l+18}"/><circle r="${l+14}" fill="transparent"/><g id="cr"><circle r="${r}" fill="var(--red)"/><circle r="${r}" fill="none" stroke="var(--red)" stroke-width="10" stroke-dasharray="${r*2*Math.PI/56}"/>${ring(5,(i,t)=>{const [p,q]=xy(r*.62,t).split(' ');return `<circle cx="${p}" cy="${q}" r="${r*.2}" fill="var(--bg)"/>`})}<path d="M${-l} 0H${l}" stroke="var(--hub)" stroke-width="${r*.2}" stroke-linecap="round"/><circle r="${r*.17}" fill="var(--rim)"/></g>${[1,-1].map(s=>`<g class="ped" data-s="${s*l}"><rect x="${-r*.36}" y="${-r*.11}" width="${r*.72}" height="${r*.22}" rx="4" fill="var(--rim)" stroke="var(--hub)" stroke-width="3"/></g>`).join('')}<text class="nm" id="yn">You</text></g>`}
 
-// Pedal in the middle at 0,0. Wide: sessions sit on an oval that grows until nothing touches. Tall: rows above and below.
-function arrange(){
- for(const a of leads){a.r=tall?46:58;a.z=a.hs.length?(tall?142:222):(tall?98:122)}
- const n=leads.length;
- if(tall){const rows=[];for(const a of leads){const l=rows.at(-1);if(!a.hs.length&&n>2&&l?.length===1&&!l[0].hs.length)l.push(a);else rows.push([a])}
-  const top=Math.floor(rows.length/2),lay=(list,s)=>{let y=s<0?-84:98;for(const row of list){const z=Math.max(...row.map(a=>a.z));y+=s*z;row.forEach((a,j)=>{a.x=row.length>1?(j?109:-109):0;a.y=y});y+=s*(z+6)}};
-  lay(rows.slice(0,top).reverse(),-1);lay(rows.slice(top),1)}
- else for(let s=170;s<3000;s+=10){const from=n===1?0:n>2&&n%2===0?Math.PI*(1+1/n):Math.PI;
-  leads.forEach((a,i)=>{const t=from+i*2*Math.PI/n;a.x=s*1.5*Math.cos(t);a.y=s*.85*Math.sin(t)});
-  if(leads.every((a,i)=>Math.hypot(a.x,a.y)>a.z+106&&leads.every((b,j)=>j<=i||Math.hypot(a.x-b.x,a.y-b.y)>a.z+b.z+8)))break}
- // Helpers fan out around their session, clear of its label underneath and of the chain to the pedal.
- const off=(t,u)=>Math.abs(Math.atan2(Math.sin(t-u),Math.cos(t-u)));
- for(const a of leads){const m=a.hs.length,back=Math.atan2(-a.y,-a.x),D=tall?100:166,free=Array.from({length:120},(_,i)=>Math.PI/2+i*Math.PI/60).filter(t=>off(t,Math.PI/2)>.85&&off(t,back)>.5);
-  a.hs.forEach((h,j)=>{const t=free[Math.floor((j+.5)/m*free.length)];h.r=tall?25:34;h.x=a.x+D*Math.cos(t);h.y=a.y+D*Math.sin(t)})}}
+// Each app has an area, split by a horizon: cloud agents in the sky, this computer's on the ground.
+// One long chain from your pedal runs along the horizon, and every wheel is driven from it. On a phone the areas stack and the chain runs down the side.
+const EMPTY={claude:["Can't show these yet",'Nothing open'],codex:["Can't show these yet",'Nothing open'],grokbot:['Nothing open',"Grok Bots don't run here"]};
+const inArea=(ar,sky)=>leads.filter(a=>(a.app||'claude')===ar.id&&!!a.cloud===sky),pulley=(x,y)=>({x,y,r:38});
+const slot=a=>a.hs.length?(tall?348:222+84*Math.ceil(a.hs.length/2)):(tall?174:176);
+function rows(list,most){const out=[];let room=0;for(const a of list){const w=slot(a);if(!out.length||w>room){out.push([]);room=Math.max(most,w)}out.at(-1).push(a);room-=w}return out}
+function hang(a,x,y){a.r=tall?40:46;a.x=x;a.y=y;a.room=a.hs.length?168:slot(a);a.hs.forEach((h,j)=>{h.r=22;h.x=x+(tall?96:116)+(tall?72:84)*Math.floor(j/2);h.y=y+(j%2?46:-36)})}
+function wide(most){const LH=172,P={cells:[],main:[],pul:[]},cols=areas.map(ar=>[true,false].map(sky=>rows(inArea(ar,sky),most)));
+ const deep=k=>{const n=Math.max(0,...cols.map(c=>c[k].length));return n?n*LH+(k?36:48):78},up=deep(0),down=deep(1);let x=124;
+ areas.forEach((ar,c)=>{const w=24+Math.max(210,...cols[c].flatMap(s=>s.map(l=>l.reduce((t,a)=>t+slot(a),0))));
+  [true,false].forEach((sky,k)=>{const s=sky?-1:1;P.cells.push({ar,sky,x,w,y:sky?-up-40:0,h:sky?up+40:down,ly:sky?-up+16:34,none:!cols[c][k].length});
+   cols[c][k].forEach((line,i)=>{let at=x+12+(w-24-line.reduce((t,a)=>t+slot(a),0))/2;line.forEach((a,j)=>{const px=at+(a.hs.length?112:slot(a)/2);hang(a,px,s*((sky?68:96)+i*LH));
+     if(i)a.drive=cols[c][k][i-1].reduce((b,d)=>Math.abs(d.x-px)<Math.abs(b.x-px)?d:b);else{a.drive=pulley(px,0);P.pul.push(a.drive)}at+=slot(a)})})});x+=w+16});
+ const end=pulley(x-34,0);P.pul.push(end);P.main=[[you,end]];P.box=[-108,Math.min(-up-40,-108),x-12,Math.max(down,124)];return P}
+function stack(){const P={cells:[],main:[],pul:[]},LH=146;let y=104,last=y;
+ for(const ar of areas){[true,false].forEach(sky=>{const lines=rows(inArea(ar,sky),348),top=sky?38:0,h=top+(lines.length?28+lines.length*LH:34);
+   P.cells.push({ar,sky,x:48,w:348,y,h,ly:y+top+(sky?16:22),none:!lines.length});
+   lines.forEach((line,i)=>{const cy=y+top+72+i*LH;last=cy;line.forEach((a,j)=>{hang(a,60+(a.hs.length?84:87)+j*174,cy);a.drive=j?line[j-1]:pulley(22,cy);if(!j)P.pul.push(a.drive)})});y+=h});y+=14}
+ const a=pulley(22,112),b=pulley(22,Math.max(last,113));P.main=last>113?[[you,a],[a,b]]:[[you,a]];P.pul.push(a);P.box=[2,-78,402,y-10];return P}
+const CLOUD='M5 15a4 4 0 0 1 .5-8A5.5 5.5 0 0 1 16 6.5a4.3 4.3 0 0 1 .5 8.5Z',LAPTOP='M4.5 4h12v9h-12ZM2 16.5h17';
+function cell(c,words){const R=16,{x,y,w,h}=c,f=16/zoom,g=14/zoom;
+ const shape=c.sky?`M${x} ${y+h}V${y+R}q0 ${-R} ${R} ${-R}H${x+w-R}q${R} 0 ${R} ${R}V${y+h}Z`:`M${x} ${y}V${y+h-R}q0 ${R} ${R} ${R}H${x+w-R}q${R} 0 ${R} ${-R}V${y}Z`,gap=c.none&&!tall;
+ const ly=c.ly,where=c.sky?'In the cloud':'On this '+computer,why=EMPTY[c.ar.id][c.sky?0:1];
+ if(!words)return `<path class="${c.sky?'up':'down'}" d="${shape}"/>`;
+ return `<g class="${c.sky?'air':''}">${c.sky?`<text class="lab an" x="${x+14}" y="${y+28}" style="font-size:${f*1.25}px">${c.ar.name}</text><text class="cnt" data-a="${c.ar.id}" x="${x+w-14}" y="${y+27}" style="font-size:${g}px"></text>`:''}<path class="ic" transform="translate(${x+13} ${ly-g*.95}) scale(${g/17})" d="${c.sky?CLOUD:LAPTOP}"/><text class="lab" x="${x+16+g*1.35}" y="${ly}" style="font-size:${g}px">${where}${c.none&&tall?': '+why:''}</text>${gap?`<text class="lab" x="${x+16+g*1.35}" y="${ly+g*1.3}" style="font-size:${g}px;opacity:.8">${why}</text>`:''}</g>`}
 
-function build(){const w=stage.clientWidth;if(!w)return;tall=w<700;arrange();
- const c=tall?84:112,box=[-c,-c,c,c+8];for(const a of leads){box[0]=Math.min(box[0],a.x-a.z);box[1]=Math.min(box[1],a.y+14-a.z);box[2]=Math.max(box[2],a.x+a.z);box[3]=Math.max(box[3],a.y+14+a.z)}
- const W=box[2]-box[0]+20,H=box[3]-box[1]+20,wide=Math.min(w/(tall?Math.max(W,430):W),1.15);
- stage.style.minHeight='';const least=H*(tall?wide:Math.min(wide,.62));if(least>stage.clientHeight)stage.style.minHeight=Math.ceil(least)+'px';
- const h=stage.clientHeight,k=Math.min(wide,h/H),vw=w/k,vh=h/k;
- svg.setAttribute('viewBox',`${(box[0]+box[2]-vw)/2} ${(box[1]+box[3]-vh)/2} ${vw} ${vh}`);
- svg.innerHTML=leads.map(a=>`<circle class="zone${a.cloud?' sky':''}" cx="${a.x}" cy="${a.y+14}" r="${a.z}"/>`).join('')+all.map((a,i)=>belt(a.p||you,a,i)).join('')+all.map(wheel).join('')+crank();
+function build(){const w=stage.clientWidth;if(!w||!areas.length)return;tall=w<700;you.x=tall?72:0;you.y=0;
+ if(tall)plan=stack();else for(let n=1500;n>=176;n-=44){plan=wide(n);if(w/(plan.box[2]-plan.box[0]+32)>=.84)break}
+ const [l,t,r,b]=plan.box,W=r-l+(tall?6:32),H=b-t+20,most=Math.min(w/W,1.2);
+ stage.style.minHeight='';const least=H*(tall?most:Math.min(most,.84));if(least>stage.clientHeight)stage.style.minHeight=Math.ceil(least)+'px';
+ const h=stage.clientHeight,k=zoom=Math.min(most,h/H),vw=w/k,vh=h/k;
+ svg.setAttribute('viewBox',`${(l+r-vw)/2} ${tall?t-10:(t+b-vh)/2} ${vw} ${vh}`);
+ svg.innerHTML=plan.cells.map(c=>cell(c)).join('')+plan.main.map(([p,q])=>belt(p,q,'m')).join('')+all.map((a,i)=>belt(a.p||a.drive,a,i)).join('')+plan.pul.map(p=>`<circle class="pul" cx="${p.x}" cy="${p.y}" r="7"/>`).join('')+plan.cells.map(c=>cell(c,1)).join('')+all.map(wheel).join('')+`<g transform="translate(${you.x} 0)">${crank()}</g>`;
  const f=16/k,g=14/k;
  for(const e of svg.querySelectorAll('.w')){const a=all[e.dataset.i];a.el=e;a.rot=e.querySelector('.rot');
-  [['.nm',f,1.15*f],['.st',g,1.15*f+1.2*g],['.bn',g,1.15*f+2.4*g]].forEach(([q,size,dy])=>{const t=e.querySelector(q);t.style.fontSize=(a.helper?g:size)+'px';t.setAttribute('y',a.r+dy)})}
- svg.querySelectorAll('.belt').forEach(b=>all[b.dataset.i].belt=b);
- $('yn').style.fontSize=f*1.1+'px';$('yn').setAttribute('y',(tall?70:100)+f);
+  // In the sky the chain comes from below, so names go above the wheel.
+  const above=a.cloud&&!tall&&!a.helper,at=above?[-a.r-8-1.25*g,-a.r-8]:[a.r+1.15*f,a.r+1.15*f+1.2*g,a.r+1.15*f+2.4*g];
+  [['.nm',f,at[0]],['.st',g,at[1]],['.bn',g,at[2]??0]].forEach(([q,size,y])=>{const t=e.querySelector(q);t.style.fontSize=(a.helper?g:size)+'px';t.setAttribute('y',a.helper?a.r+1.1*g:y)})}
+ svg.querySelectorAll('.belt').forEach(b=>{if(b.dataset.i!=='m')all[b.dataset.i].belt=b});
+ $('yn').style.fontSize=f*1.1+'px';$('yn').setAttribute('y',tall?6:100+f);$('yn').setAttribute('x',tall?96:0);$('yn').style.textAnchor=tall?'start':'middle';
  ready=true;paint();if(open){fill();place()}}
 
 function paint(){if(!ready)return;
- for(const a of all){const s=look(a),e=a.el,back=a.status==='background',bn=a.helper?'':home(a)+(back?`, ${a.background?.count||1} in background`:'');
-  e.setAttribute('class','w '+s.k+(a.helper?' hp':'')+(back?' back':'')+(open===a?' on':''));
-  put(e.querySelector('.nm'),cut(a.name,a.helper?(tall?10:13):21));put(e.querySelector('.st'),a.helper?'':maker(a)+': '+s.s);put(e.querySelector('.bn'),bn);
-  e.setAttribute('aria-label',`${a.name}, ${a.helper?'':maker(a)+', '}${s.s}${bn?', '+bn:''}`);e.querySelector('.tok').setAttribute('stroke-dasharray',pct(a)+' 200')}
- const n=leads.filter(a=>!RESTING.has(a.status)).length;put($('sum'),n?`${n} session${n>1?'s':''} on the go`:'Nothing running');$('none').hidden=leads.length>0||!online;
+ for(const a of all){const s=look(a),e=a.el,back=a.status==='background',bn=back?`${a.background?.count||1} in background`:'';
+  e.setAttribute('class','w '+s.k+(a.helper?' hp':'')+(back?' back':'')+(a.cloud?' air':'')+(open===a?' on':''));
+  put(e.querySelector('.nm'),cut(a.name,a.helper?(tall?9:11):Math.max(8,Math.floor((a.room*zoom-10)/7.5))));put(e.querySelector('.st'),a.helper?'':s.s);put(e.querySelector('.bn'),bn);
+  e.setAttribute('aria-label',`${a.name}, ${a.helper?'':maker(a)+', '+home(a)+', '}${s.s}${bn?', '+bn:''}`);e.querySelector('.tok').setAttribute('stroke-dasharray',pct(a)+' 200')}
+ for(const c of svg.querySelectorAll('.cnt')){const mine=leads.filter(a=>(a.app||'claude')===c.dataset.a),bad=mine.filter(a=>look(a).k==='need').length,go=mine.filter(a=>a.status==='working').length;put(c,bad?`${bad} ${bad>1?'need':'needs'} you`:go?go+' working':'');c.setAttribute('class','cnt'+(bad?' need':''))}
+ const n=leads.filter(a=>!RESTING.has(a.status)).length;put($('sum'),n?`${n} session${n>1?'s':''} on the go`:'Nothing running');$('none').hidden=areas.length>0||!online;
  const N=nextUp();put($('hold'),N.l);put($('nx'),N.d);$('hold').disabled=!N.f;lists();jobs()}
 
 // One pedal = the next useful thing: a stuck session first, then the next job, then finished work to check.
@@ -1491,7 +1511,7 @@ const tell=t=>{$('say').hidden=!t;put($('say'),t||'')};
 async function post(path,body){try{const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Wheels':KEY},body:JSON.stringify(body)});return r.ok?(await r.json()).problem:'This page is out of date. Refresh it and try again.'}catch(e){return"Can't reach your computer."}}
 async function reply(a,body){const key=a.ask.key;if(sent===key)return;sent=key;$('act').querySelectorAll('button,input').forEach(e=>e.disabled=true);
  const bad=await post('answer',{key,...body});if(bad){sent='';drawn='';if(open===a){fill();tell(bad)}return}
- you.v=5;a.v=Math.max(a.v,.4);if(open!==a)return;if(card.classList.contains('sheet'))return hide();tell('Sent. The wheel turns in a moment.')}
+ you.v=5;a.v=Math.max(a.v,.4);a.told=Date.now();if(open!==a)return;if(card.classList.contains('sheet'))return hide();tell('Sent. The wheel turns in a moment.')}
 function own(label,button,fn){const f=mk('form','','own'),i=mk('input');i.placeholder=label;i.setAttribute('aria-label',label);i.autocomplete='off';f.append(i,mk('button',button));f.onsubmit=e=>{e.preventDefault();const t=i.value.trim();if(t)fn(t)};return f}
 // Redrawn only when what it offers changes, so typing in it is never interrupted.
 function actions(a){const k=a.ask,step=k&&pick?.key===k.key?pick.at:0,key=[a.id,k?.key,step,a.canOpen,look(a).k].join();card.classList.toggle('wide',!!k);if(key===drawn)return;drawn=key;
@@ -1532,8 +1552,8 @@ function sync(list){const next=new Map(),keep=d=>{const a=Object.assign(nodes.ge
  leads=list.map(keep);for(const a of leads)a.hs=a.helpers.slice(0,5).map(h=>Object.assign(keep(h),{helper:1,p:a,context:200000}));
  nodes=next;all=[...next.values()];if(open&&!next.has(open.id))hide()}
 async function refresh(){
- try{const r=await fetch(document.hasFocus()&&!document.hidden?'state?looking':'state',{signal:AbortSignal.timeout(8000)});if(!r.ok)throw 0;const d=await r.json();online=!d.error&&d.at>0;now=d.now;queue=d.jobs;spots=d.places;tools=d.apps;canStart=d.canStart;computer=d.computer;$('set').hidden=!canStart;alerts=d.alerts;put($('al'),alerts?'Turn alerts off':'Turn alerts on');$('fg').hidden=!d.phones;sync(d.agents.sort((a,b)=>a.cloud-b.cloud));
-  const s=all.map(a=>a.id+(a.p?.id||'')).join();if(s!==shape){shape=s;build()}else paint();
+ try{const r=await fetch(document.hasFocus()&&!document.hidden?'state?looking':'state',{signal:AbortSignal.timeout(8000)});if(!r.ok)throw 0;const d=await r.json();online=!d.error&&d.at>0;now=d.now;queue=d.jobs;spots=d.places;tools=d.apps;canStart=d.canStart;computer=d.computer;areas=d.areas;$('set').hidden=!canStart;alerts=d.alerts;put($('al'),alerts?'Turn alerts off':'Turn alerts on');$('fg').hidden=!d.phones;sync(d.agents.sort((a,b)=>a.cloud-b.cloud));
+  const s=JSON.stringify([areas,all.map(a=>[a.id,a.p?.id,a.cloud])]);if(s!==shape){shape=s;build()}else paint();
   if(open){fill();place()}usage(d.usage);if(d.demo)put($('use').lastChild,'Demo with made-up sessions');const n=stuck().length,p=pauses();
   put($('sub'),(d.error?`Can't read your sessions: ${d.error}`:!online?'Looking for your sessions\u2026':n?`${n} ${n>1?'wheels need':'wheel needs'} you.`:leads.length?'Nothing is stuck.':'')+(online&&leads.length?` ${p||'Nothing'} will pause if your ${computer} sleeps.`:''))
  }catch(e){online=false;paint();put($('sub'),"Can't reach your computer. It may be asleep, or wheels.py isn't running.")}}
@@ -1543,6 +1563,7 @@ requestAnimationFrame(function tick(t){const d=Math.min(.05,Math.max(0,(t-last)/
  for(const a of all){const to=online&&look(a).k==='go'?1:0;any=Math.max(any,to);a.v+=(to-a.v)*Math.min(1,d*(to?1:.6));if(!still)a.a+=a.v*4*d}
  you.v+=((any?.8:0)-you.v)*Math.min(1,d*1.5);if(!still)you.a+=you.v*d;
  for(const a of all){a.rot.setAttribute('transform',`rotate(${(a.a*57.296%360).toFixed(1)})`);a.belt.setAttribute('stroke-dashoffset',(-(a.p||you).a*22%1000).toFixed(1))}
+ svg.querySelectorAll('.belt[data-i=m]').forEach(b=>b.setAttribute('stroke-dashoffset',(-you.a*22%1000).toFixed(1)));
  $('cr').setAttribute('transform',`rotate(${you.a*57.296})`);svg.querySelectorAll('.ped').forEach(p=>p.setAttribute('transform',`translate(${p.dataset.s*Math.cos(you.a)} ${p.dataset.s*Math.sin(you.a)})`))});
 new ResizeObserver(()=>requestAnimationFrame(build)).observe(stage);load();
 }
