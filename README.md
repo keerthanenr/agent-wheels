@@ -1,6 +1,6 @@
 # Agent wheels
 
-**Every Claude Code and Codex session on your Mac, drawn as a spinning wheel. When one stops, you pedal.**
+**Claude Code, Codex and Grok Bot in one place, drawn as spinning wheels. When one stops, you pedal.**
 
 ![The demo: two wheels are red, the pedal opens each one, an answer sets it spinning, then the pedal starts the next job.](docs/demo.gif)
 
@@ -48,7 +48,7 @@ On a Mac, **Open chat** brings that session's Terminal tab to the front.
 
 ## Up next
 
-Add jobs to a list and pick a folder for each. When nothing is stuck, the pedal starts the next one as a normal Claude Code session in a new Terminal window. It uses your plan like any other session.
+Add jobs to a list and pick who does each one: Claude Code, Codex or Grok Bot. When nothing is stuck, the pedal starts the next one. Claude Code and Codex jobs open as normal sessions in a new Terminal window, in the folder you pick. Grok Bot jobs land in its message box for you to send. They use your plans as usual.
 
 A job waits while another session is busy in its folder, so two agents don't edit the same files. Start skips the wait. Jobs are saved in `~/.wheels/jobs.json`. Starting them needs a Mac.
 
@@ -59,6 +59,12 @@ You get a Mac notification when a wheel has been red for about eight seconds, un
 ## Codex
 
 Codex sessions get wheels too, named after their folder. After `setup`, Codex asks you to review the new hook. Once you trust it, the wheel turns red when Codex needs your approval. You answer in Codex, because it holds back its own prompt until a hook finishes. The wheel can stay red for a while after you approve a slow command, until its output arrives.
+
+## Grok Bot
+
+If the Grok Bot app is open on your Mac, it gets one wheel. Its bots run in the cloud and there's no public way to list them, so the wheel only shows whether the app's Dock badge says there's something new. It can't show which bot, or whether one is working. Sending a job uses Grok Bot's [official link](https://docs.grok.com/grok-bot/deep-links), which needs a primary Bot.
+
+Grok Build, the terminal agent, isn't supported yet.
 
 ## On your phone
 
@@ -83,7 +89,7 @@ Install [Tailscale](https://tailscale.com) on both, run `tailscale serve --bg 87
 - Tested on macOS with Claude Code 2.1.358. An earlier, view-only version ran on Linux.
 - Open chat only works with Apple's Terminal app.
 - Codex approvals and phone access are new and lightly tested.
-- It only sees Claude Code and Codex sessions on this computer, not claude.ai chats or cloud sessions.
+- Apart from the Grok Bot badge, it only sees sessions on this computer, not claude.ai chats or cloud sessions.
 - Session status and transcripts aren't a stable format, so a Claude Code update could break parts of it.
 
 ## Contributing

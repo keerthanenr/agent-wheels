@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Agent wheels: every Claude Code and Codex session on this computer, drawn as a spinning wheel.
+"""Agent wheels: every Claude Code and Codex session on this computer, and Grok Bot, drawn as spinning wheels.
 
   python3 wheels.py            start it, then open http://localhost:8799
   python3 wheels.py demo       try it with made-up sessions, without touching Claude Code
@@ -13,7 +13,7 @@ and the jobs you add to Up next, which are kept in ~/.wheels/jobs.json.
 The one piece of chat it shows is what a stuck session is asking you: the question and its
 choices, or what it wants permission to do. That stays in memory and is never saved.
 """
-import datetime, errno, glob, hashlib, hmac, http.client, json, os, secrets, shlex, shutil, subprocess, sys, tempfile, threading, time, uuid
+import datetime, errno, glob, hashlib, hmac, http.client, json, os, secrets, shlex, shutil, subprocess, sys, tempfile, threading, time, urllib.parse, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("WHEELS_PORT", "8799"))
@@ -159,7 +159,37 @@ def snapshot():
         out += codex()
     except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
         pass  # Codex's log isn't a stable format, and the Claude wheels should keep going without it
-    return sorted(out, key=lambda a: a["startedAt"] or 0)
+    return sorted(out, key=lambda a: a["startedAt"] or 0) + grokbot()
+
+
+# ---- Grok Bot: its bots run in the cloud, so all we can see is whether the app's Dock badge is lit -----
+
+GROKBOT = "com.anysphere.sand"
+
+
+def grokbot():
+    if sys.platform != "darwin":
+        return []
+    try:
+        said = subprocess.run(["lsappinfo", "info", "-only", "StatusLabel", GROKBOT], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if "StatusLabel" not in said:
+        return []  # the app isn't open
+    badge = said.split('"label"="', 1)[1].split('"')[0] if '"label"="' in said else ""
+    return [{"id": "grokbot", "app": "grokbot", "cwd": None, "tty": None, "name": "Grok Bot", "folder": "",
+             "status": "unread" if badge else "quiet", "background": None, "waitingFor": None, "since": None, "startedAt": None,
+             "tokens": None, "context": DEFAULT_CONTEXT, "contextKnown": False, "helpers": []}]
+
+
+def apps():
+    """Where a job can go."""
+    out = [{"id": "claude", "name": "Claude Code"}]
+    if DEMO or shutil.which("codex"):
+        out.append({"id": "codex", "name": "Codex"})
+    if DEMO or any(os.path.isdir(os.path.expanduser(p)) for p in ("/Applications/Grok Bot.app", "~/Applications/Grok Bot.app")):
+        out.append({"id": "grokbot", "name": "Grok Bot"})
+    return out
 
 
 # ---- Codex sessions: a running Codex keeps its session log open, so that's how we find it -----
@@ -485,6 +515,8 @@ def tty(pid):
 
 
 def open_chat(sid):
+    if sid == "grokbot":
+        return None if subprocess.run(["open", "-b", GROKBOT], capture_output=True, timeout=30).returncode == 0 else "Couldn't open Grok Bot."
     where = next((a.get("tty") for a in STATE["agents"] if a["id"] == sid), None)
     if not where:
         return "That chat isn't in a Terminal tab."
@@ -561,13 +593,18 @@ def keep(rows):
 def add_job(d):
     # Control characters become spaces, so a job is always one plain line.
     text = " ".join("".join(c if c.isprintable() else " " for c in d["text"]).split())
-    path = next((p for p in places() if place_id(p) == d.get("place")), None)
+    app = d.get("app") or "claude"
+    path = None if app == "grokbot" else next((p for p in places() if place_id(p) == d.get("place")), None)
     if not text or len(text) > LONGEST:
         return "Write the job in one line." if not text else "That job is too long."
-    if not path:
+    if app not in [a["id"] for a in apps()]:
+        return "That app isn't on this computer."
+    if app == "grokbot" and len(text) > 1000:
+        return "Grok Bot takes up to 1,000 characters."
+    if not path and app != "grokbot":
         return "Pick a folder for it."
     with JOBS_LOCK:
-        keep(jobs() + [{"id": uuid.uuid4().hex, "text": text, "path": path}])
+        keep(jobs() + [{"id": uuid.uuid4().hex, "text": text, "path": path, "app": app}])
 
 
 def drop_job(d):
@@ -585,6 +622,11 @@ def start_job(d):
             DEMO_STARTED.append(dict(job, at=time.time()))
         elif sys.platform != "darwin":
             return "Starting jobs only works on a Mac for now."
+        elif job.get("app") == "grokbot":
+            # Grok Bot's own link. It fills in the message box and leaves sending to you.
+            link = "grokbot://app/v1/prompt?text=" + urllib.parse.quote(job["text"], safe="")
+            if subprocess.run(["open", link], capture_output=True, timeout=30).returncode:
+                return "Couldn't open Grok Bot."
         elif not os.path.isdir(job["path"]):
             return "That folder isn't there any more."
         else:
@@ -604,7 +646,7 @@ def start_job(d):
 
 
 def run_job(jid):
-    """Runs in the new Terminal window: becomes an ordinary Claude Code session with the job as its first message."""
+    """Runs in the new Terminal window: becomes an ordinary Claude Code or Codex session with the job as its first message."""
     path = os.path.join(STORE, "started", os.path.basename(jid) + ".json")
     job = load(path)
     if not job:
@@ -612,7 +654,10 @@ def run_job(jid):
     os.unlink(path)
     os.chdir(job["path"])
     text = job["text"]
-    os.execv(claude_bin(), ["claude", " " + text if text.startswith("-") else text])  # a leading dash would be read as an option
+    codex_bin = shutil.which("codex") if job.get("app") == "codex" else None
+    if job.get("app") == "codex" and not codex_bin:
+        sys.exit("Can't find the codex command. The job was: " + text)
+    os.execv(codex_bin or claude_bin(), ["codex" if codex_bin else "claude", " " + text if text.startswith("-") else text])  # a leading dash would be read as an option
 
 
 def poll():
@@ -791,9 +836,11 @@ class Handler(BaseHTTPRequestHandler):
                 LOOKED["at"] = time.time()
             here = self.local()  # opening a Terminal tab only helps on this computer
             agents = [dict({k: v for k, v in a.items() if k not in ("tty", "cwd")}, place=place_id(a["cwd"]) if a.get("cwd") else None,
-                           canOpen=bool(here and a.get("tty"))) for a in with_asks(STATE["agents"])]
+                           canOpen=bool(here and (a.get("tty") or a.get("app") == "grokbot"))) for a in with_asks(STATE["agents"])]
             body = dict(STATE, agents=agents, now=time.time(), demo=DEMO, canStart=here, alerts=alerts_on(), phones=len(load(DEVICES, [])),
-                        jobs=[{"id": j["id"], "text": j["text"], "place": place_id(j["path"]), "folder": place_name(j["path"])} for j in jobs()],
+                        jobs=[{"id": j["id"], "text": j["text"], "app": j.get("app") or "claude",
+                               "place": place_id(j["path"]) if j["path"] else None, "folder": place_name(j["path"]) if j["path"] else ""} for j in jobs()],
+                        apps=apps() if here else [],
                         places=[{"id": place_id(p), "name": place_name(p)} for p in places()] if here else [], usage=load(os.path.join(STORE, "usage.json")))
             if DEMO:
                 body["usage"] = {"at": time.time(), "five_hour": {"used_percentage": 38, "resets_at": time.time() + 7800},
@@ -899,7 +946,7 @@ footer{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px 36px;
 footer h2{margin:0 0 4px;font-size:17px}footer h2 span{font-weight:400}footer ul{list-style:none;margin:0;padding:0}footer li{display:flex;align-items:center;gap:6px;min-height:44px}footer li span{flex:1;line-height:1.2;overflow-wrap:anywhere}
 footer li button{padding:0 10px;font-size:15px;background:none;color:var(--ink);text-decoration:underline;text-underline-offset:3px}.no{opacity:.8}
 [hidden]{display:none!important}
-#add{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px;margin:8px 0}#add input,#add select{height:44px;padding:0 12px;border:2px solid var(--off);border-radius:8px;background:var(--zone);color:var(--ink);font:16px "IBM Plex Sans Condensed","Arial Narrow",sans-serif}#add input{grid-column:1/-1}#add :is(input,select):focus{outline:0;border-color:var(--ink)}#add button{border-radius:8px}#qs{margin:8px 0 0;font-weight:600}#q{max-height:176px;overflow:auto}
+#add{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;gap:6px;margin:8px 0}#add input,#add select{height:44px;padding:0 12px;border:2px solid var(--off);border-radius:8px;background:var(--zone);color:var(--ink);font:16px "IBM Plex Sans Condensed","Arial Narrow",sans-serif}#add input{grid-column:1/-1}#add :is(input,select):focus{outline:0;border-color:var(--ink)}#add button{border-radius:8px}#add select[hidden]+button{grid-column:3}#qs button{padding:0;min-height:0;margin-left:8px;background:none;color:var(--ink);text-decoration:underline;text-underline-offset:3px}#qs{margin:8px 0 0;font-weight:600}#q{max-height:176px;overflow:auto}
 @media(max-width:960px){footer{grid-template-columns:repeat(2,minmax(0,1fr))}.go{grid-column:1/-1}}
 @media(max-width:640px){footer{grid-template-columns:minmax(0,1fr)}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
@@ -908,13 +955,13 @@ footer li button{padding:0 10px;font-size:15px;background:none;color:var(--ink);
 <main id="stage"><svg id="svg" aria-label="Your sessions, drawn as wheels driven by your pedals"></svg><p id="none" hidden>No Claude Code or Codex sessions are open on this computer. Start one and its wheel appears here.</p>
 <div id="card" tabindex="-1" role="dialog" aria-label="Wheel details"><button id="shut" aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6L18 18M18 6L6 18"/></svg></button><h2 id="cn"></h2><p class="s" id="cs"></p><p id="cd"></p><div class="cx" id="cx"><span id="ct"></span><i><b id="cb"></b></i></div><div id="act"></div><p id="say" role="status" hidden></p></div></main>
 <footer><div class="go"><button id="hold" disabled>Pedal</button><p id="nx"></p><small><svg class="key" viewBox="0 0 24 24" aria-hidden="true"><circle class="tire" cx="12" cy="12" r="9" stroke-width="6"/><circle class="tok" cx="12" cy="12" r="9" stroke-width="3.6" pathLength="100" stroke-dasharray="60 200" transform="rotate(-90 12 12)"/></svg>Yellow line: how full that agent's memory is.</small></div>
-<section><h2>Up next <span id="qn"></span></h2><form id="add" hidden><input id="new" aria-label="Add a job" placeholder="Add a job" autocomplete="off" maxlength="4000"><select id="who" aria-label="Which folder is it for"></select><button>Add</button></form><ul id="q"></ul><p id="qs" role="status" hidden></p></section>
+<section><h2>Up next <span id="qn"></span></h2><form id="add" hidden><input id="new" aria-label="Add a job" placeholder="Add a job" autocomplete="off" maxlength="4000"><select id="ap" aria-label="Which agent should do it"></select><select id="who" aria-label="Which folder is it for"></select><button>Add</button></form><ul id="q"></ul><p id="qs" role="status" hidden></p></section>
 <section><h2>Finished, check these <span id="on"></span></h2><ul id="o"></ul></section></footer>
 <script>
 {
 const $=i=>document.getElementById(i),svg=$('svg'),stage=$('stage'),card=$('card'),still=matchMedia('(prefers-reduced-motion:reduce)').matches;
 // leads = sessions, each with its helpers in .hs. all = every wheel. Wheels keep their object between updates, so they keep turning.
-const you={x:0,y:0,a:.6,v:0};let leads=[],all=[],nodes=new Map(),shape=null,tall=false,ready=false,online=false,now=0,turn=0,open=null,pinned=false,timer,listed='',drawn='',pick=null,sent='',queue=[],spots=[],canStart=false,alerts=true,starting=false,queued='',spotted='';const KEY='__PAGE_KEY__';
+const you={x:0,y:0,a:.6,v:0};let leads=[],all=[],nodes=new Map(),shape=null,tall=false,ready=false,online=false,now=0,turn=0,open=null,pinned=false,timer,listed='',drawn='',pick=null,sent='',queue=[],spots=[],tools=[],tooled='',canStart=false,alerts=true,starting=false,queued='',spotted='';const KEY='__PAGE_KEY__';
 const WAIT={'permission prompt':'Needs your OK','input needed':'Question for you'};
 const span=s=>{const m=Math.max(1,Math.round(s/60));return m<60?m+'m':m<1440?`${Math.floor(m/60)}h ${m%60}m`:`${Math.floor(m/1440)}d ${Math.floor(m%1440/60)}h`};
 const behind=a=>{const n=a.background?.count;return n>1?`${n} commands are`:'A command is'};
@@ -923,6 +970,8 @@ const look=a=>a.helper?{k:'go',s:'Helping',d:`Working for ${a.p.name}.`}:{
  needs:{k:'need',s:WAIT[a.waitingFor]||'Needs you',d:a.app==='codex'?'Codex stopped to ask your permission. Open the chat to answer it.':a.ask?(a.ask.kind==='question'?'Stopped until you answer. Pick a reply and the wheel turns.':'Stopped until you say yes or no.'):'Stopped until you answer. Reply in that session, or from the Claude app if Remote Control is on.'},
  failed:{k:'need',s:'Failed',d:'It hit an error and stopped. Open that session to see what happened.'},
  done:{k:'idle',s:'Finished',d:'The job is done and ready to check.'},
+ unread:{k:'idle',s:'New activity',d:'One of your bots has something new for you. Open the app to see it.'},
+ quiet:{k:'idle',s:'Nothing new',d:'Your bots run in the cloud, so this can only show when one of them has something new for you.'},
  stopped:{k:'idle',s:'Stopped',d:'This session was stopped.'},
  background:{k:'idle',s:'Your turn',d:`Finished its last reply. ${behind(a)} still running in the background${a.background?.seconds?', going for '+span(a.background.seconds):''}.`},
  idle:{k:'idle',s:'Your turn',d:'Finished its last reply and has nothing to do until you send something.'}}[a.status];
@@ -971,28 +1020,30 @@ function paint(){if(!ready)return;
   e.setAttribute('class','w '+s.k+(a.helper?' hp':'')+(bn?' back':'')+(open===a?' on':''));
   put(e.querySelector('.nm'),cut(a.name,a.helper?(tall?10:13):21));put(e.querySelector('.st'),a.helper?'':(a.app==='codex'?'Codex: ':'')+s.s);put(e.querySelector('.bn'),bn);
   e.setAttribute('aria-label',`${a.name}, ${a.app==='codex'?'Codex, ':''}${s.s}${bn?', '+bn:''}`);e.querySelector('.tok').setAttribute('stroke-dasharray',pct(a)+' 200')}
- const n=leads.length;put($('sum'),n?`${n} session${n>1?'s':''} on the go`:'Nothing running');$('none').hidden=n>0||!online;
+ const n=leads.filter(a=>a.status!=='quiet').length;put($('sum'),n?`${n} session${n>1?'s':''} on the go`:'Nothing running');$('none').hidden=leads.length>0||!online;
  const N=nextUp();put($('hold'),N.l);put($('nx'),N.d);$('hold').disabled=!N.f;lists();jobs()}
 
 // One pedal = the next useful thing: a stuck session first, then the next job, then finished work to check.
 // A job waits while a session is busy in its folder, so two agents don't edit the same files. Its Start button skips the wait.
-const taken=j=>leads.some(a=>a.place===j.place&&(a.status==='working'||a.status==='needs')),ripe=()=>queue.find(j=>!taken(j));
-const stuck=()=>leads.filter(a=>look(a).k==='need'),finished=()=>leads.filter(a=>look(a).k==='idle').sort((a,b)=>(b.since||0)-(a.since||0));
+const taken=j=>j.place&&leads.some(a=>a.place===j.place&&(a.status==='working'||a.status==='needs')),ripe=()=>queue.find(j=>!taken(j));
+const stuck=()=>leads.filter(a=>look(a).k==='need'),finished=()=>leads.filter(a=>look(a).k==='idle'&&a.status!=='quiet').sort((a,b)=>(b.since||0)-(a.since||0));
 function nextUp(){const pick=l=>l[turn%l.length],need=stuck(),fin=finished();
  if(!online)return{l:'Not connected',d:''};
  if(need.length){const a=pick(need);return{l:'Pedal: answer '+cut(a.name,24),d:look(a).s+(a.ask?'. Pick a reply and the wheel turns.':'. Open it to see what it needs.'),f:()=>see(a)}}
  const j=canStart&&ripe();if(starting)return{l:'Starting\u2026',d:'Its wheel appears in a few seconds.'};
- if(j)return{l:'Pedal: start next job',d:`Starts \u201c${cut(j.text,60)}\u201d in ${j.folder}.`,f:()=>start(j)};
- if(fin.length){const a=pick(fin);return{l:'Pedal: check '+cut(a.name,24),d:'Nothing is stuck. This one is waiting for its next message.',f:()=>see(a)}}
- return leads.length?{l:'Everyone is busy',d:'Nothing needs you. Go and get a coffee.'}:{l:'Nothing to pedal',d:'Start a Claude session and its wheel appears here.'}}
-const note=t=>{$('qs').hidden=!t;put($('qs'),t||'')};
+ if(j)return{l:'Pedal: start next job',d:`Starts \u201c${cut(j.text,60)}\u201d ${j.app==='grokbot'?'in Grok Bot':`in ${j.folder}`}${j.app==='codex'?' with Codex':''}.`,f:()=>start(j)};
+ if(fin.length){const a=pick(fin);return{l:'Pedal: check '+cut(a.name,24),d:a.status==='unread'?'Nothing is stuck. One of your bots has something new.':'Nothing is stuck. This one is waiting for its next message.',f:()=>see(a)}}
+ return leads.some(a=>a.status!=='quiet')?{l:'Everyone is busy',d:'Nothing needs you. Go and get a coffee.'}:{l:'Nothing to pedal',d:'Start a Claude session and its wheel appears here.'}}
+const note=(t,back)=>{$('qs').hidden=!t;$('qs').replaceChildren(t||'');if(back)$('qs').append(mk('button','Put it back','',back))},label=j=>tools.find(t=>t.id===j.app)?.name||'';
 async function start(j){if(starting)return;starting=true;note('');paint();const bad=await post('start',{id:j.id});if(!bad){queue=queue.filter(q=>q!==j);you.v=5}
- note(bad||'Opened in a new Terminal window. If no wheel appears, it may be asking you to trust that folder.');setTimeout(()=>{starting=false;paint()},bad?0:2500);paint()}
+ if(!bad&&j.app==='grokbot')note("It's in Grok Bot's message box, ready for you to send. If it isn't, set a primary Bot in the app first.",async()=>{note(await post('job',{text:j.text,app:j.app}));refresh()});
+ else note(bad||'Opened in a new Terminal window. If no wheel appears, it may be asking you to trust that folder.');setTimeout(()=>{starting=false;paint()},bad?0:2500);paint()}
 function jobs(){const key=JSON.stringify([queue,queue.map(taken),canStart,starting]);if(key!==queued){queued=key;$('qn').textContent=queue.length||'';$('add').hidden=!canStart;
-  $('q').replaceChildren(...(queue.length?queue.map(j=>{const li=mk('li'),n=mk('span',j.text);n.append(mk('small',j.folder+(taken(j)?', waiting for the session there':'')));li.append(n);
+  $('q').replaceChildren(...(queue.length?queue.map(j=>{const li=mk('li'),n=mk('span',j.text);n.append(mk('small',(j.app==='claude'?j.folder:j.folder?label(j)+' in '+j.folder:label(j))+(taken(j)?', waiting for the session there':'')));li.append(n);
    if(canStart){const b=mk('button','Start','',()=>start(j)),x=mk('button','Remove','',async()=>{const bad=await post('drop',{id:j.id});if(!bad)queue=queue.filter(q=>q!==j);note(bad);paint()});b.disabled=starting;b.setAttribute('aria-label','Start '+j.text);x.setAttribute('aria-label','Remove '+j.text);li.append(b,x)}return li}):[mk('li','Add a job and the pedal starts it when nothing is stuck.','no')]))}
+ const g=JSON.stringify(tools);if(g!==tooled&&document.activeElement!==$('ap')){tooled=g;$('ap').replaceChildren(...tools.map(p=>{const o=mk('option',p.name);o.value=p.id;return o}));$('ap').hidden=tools.length<2;$('ap').onchange=()=>$('who').hidden=$('ap').value==='grokbot';$('ap').onchange()}
  const k=JSON.stringify(spots);if(k!==spotted&&document.activeElement!==$('who')){spotted=k;const was=$('who').value;$('who').replaceChildren(...spots.map(p=>{const o=mk('option',p.name);o.value=p.id;return o}));if(spots.some(p=>p.id===was))$('who').value=was}}
-$('add').onsubmit=async e=>{e.preventDefault();const text=$('new').value.trim();if(!text)return;const bad=await post('job',{text,place:$('who').value});note(bad);if(!bad){$('new').value='';await refresh()}};
+$('add').onsubmit=async e=>{e.preventDefault();const text=$('new').value.trim();if(!text)return;const bad=await post('job',{text,app:$('ap').value,place:$('who').value});note(bad);if(!bad){$('new').value='';await refresh()}};
 const say=t=>{$('hs').hidden=!t;put($('hs'),t||'')};
 $('al').onclick=async()=>{const on=!alerts,bad=await post('alerts',{on});say(bad||(on?'You get a Mac alert when a wheel turns red and this page is not in front.':'Alerts are off.'));refresh()};
 $('ph').onclick=async()=>say(await post('code',{}));$('fg').onclick=async()=>{say(await post('forget',{})||'Done. Every phone needs a new code to connect.');refresh()};
@@ -1024,7 +1075,7 @@ function own(label,button,fn){const f=mk('form','','own'),i=mk('input');i.placeh
 // Redrawn only when what it offers changes, so typing in it is never interrupted.
 function actions(a){const k=a.ask,step=k&&pick?.key===k.key?pick.at:0,key=[a.id,k?.key,step,a.canOpen,look(a).k].join();card.classList.toggle('wide',!!k);if(key===drawn)return;drawn=key;
  const box=$('act');box.replaceChildren();if(!k||sent!==k.key)tell('');
- const chat=()=>mk('button','Open chat',k?'q':'full',async()=>tell(await post('open',{id:a.id})));
+ const chat=()=>mk('button',a.app==='grokbot'?'Open Grok Bot':'Open chat',k?'q':'full',async()=>tell(await post('open',{id:a.id})));
  if(k?.kind==='question'){if(pick?.key!==k.key)pick={key:k.key,at:0,answers:{}};const q=k.questions[pick.at],n=k.questions.length;
   const next=t=>{pick.answers[q.question]=t;if(pick.at+1<n){pick.at++;fill();place()}else reply(a,{answers:pick.answers})};
   box.append(mk('h3',(n>1?`${pick.at+1} of ${n}. `:'')+q.question));const l=mk('div','','opts');
@@ -1060,7 +1111,7 @@ function sync(list){const next=new Map(),keep=d=>{const a=Object.assign(nodes.ge
  leads=list.map(keep);for(const a of leads)a.hs=a.helpers.slice(0,5).map(h=>Object.assign(keep(h),{helper:1,p:a,context:200000}));
  nodes=next;all=[...next.values()];if(open&&!next.has(open.id))hide()}
 async function refresh(){
- try{const r=await fetch(document.hasFocus()&&!document.hidden?'state?looking':'state',{signal:AbortSignal.timeout(8000)});if(!r.ok)throw 0;const d=await r.json();online=!d.error&&d.at>0;now=d.now;queue=d.jobs;spots=d.places;canStart=d.canStart;$('set').hidden=!canStart;alerts=d.alerts;put($('al'),alerts?'Turn alerts off':'Turn alerts on');$('fg').hidden=!d.phones;sync(d.agents);
+ try{const r=await fetch(document.hasFocus()&&!document.hidden?'state?looking':'state',{signal:AbortSignal.timeout(8000)});if(!r.ok)throw 0;const d=await r.json();online=!d.error&&d.at>0;now=d.now;queue=d.jobs;spots=d.places;tools=d.apps;canStart=d.canStart;$('set').hidden=!canStart;alerts=d.alerts;put($('al'),alerts?'Turn alerts off':'Turn alerts on');$('fg').hidden=!d.phones;sync(d.agents);
   const s=all.map(a=>a.id+(a.p?.id||'')).join();if(s!==shape){shape=s;build()}else paint();
   if(open){fill();place()}usage(d.usage);if(d.demo)put($('use').lastChild,'Demo with made-up sessions');const n=stuck().length;
   put($('sub'),d.error?`Can't read your sessions: ${d.error}`:!online?'Looking for your sessions\u2026':n?`${n} ${n>1?'wheels need':'wheel needs'} you.`:leads.length?'Nothing is stuck.':'')
