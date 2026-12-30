@@ -7,13 +7,15 @@
                                (adds a status line and a PermissionRequest hook to Claude Code,
                                and a PermissionRequest hook to Codex if you have it)
   python3 wheels.py unsetup    take them out again
+  python3 wheels.py grokbot    connect one of your Grok Bots, through a small server on your own Cloudflare account
 
 It listens on this computer only. The page gets names, folders, status and token counts,
 and the jobs you add to Up next, which are kept in ~/.wheels/jobs.json.
 The one piece of chat it shows is what a stuck session is asking you: the question and its
-choices, or what it wants permission to do. That stays in memory and is never saved.
+choices, or what it wants permission to do. That stays in memory and is never saved here.
+A Grok Bot's question also waits on your Cloudflare server, until you answer it or a day passes.
 """
-import datetime, errno, glob, hashlib, hmac, http.client, json, os, secrets, shlex, shutil, subprocess, sys, tempfile, threading, time, urllib.parse, uuid
+import datetime, errno, getpass, glob, hashlib, hmac, http.client, json, os, secrets, shlex, shutil, ssl, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("WHEELS_PORT", "8799"))
@@ -128,7 +130,23 @@ STATUS = {"busy": "working", "working": "working", "waiting": "needs", "blocked"
           "idle": "idle", "shell": "background", "done": "done", "failed": "failed", "stopped": "stopped"}
 
 
+def has_claude():
+    try:
+        return bool(claude_bin())
+    except RuntimeError:
+        return False
+
+
 def snapshot():
+    out = claude() if has_claude() else []
+    try:
+        out += codex()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+        pass  # Codex's log isn't a stable format, and the other wheels should keep going without it
+    return sorted(out, key=lambda a: a["startedAt"] or 0) + (grok_bots() or grokbot())
+
+
+def claude():
     run = subprocess.run([claude_bin(), "agents", "--json"], capture_output=True, text=True, timeout=20,
                          cwd=os.path.expanduser("~"), stdin=subprocess.DEVNULL)
     if run.returncode:
@@ -155,14 +173,10 @@ def snapshot():
             "since": own.get("statusUpdatedAt"), "startedAt": s.get("startedAt"), "tokens": used,
             "context": size or DEFAULT_CONTEXT, "contextKnown": bool(size),
             "helpers": helpers(logs[0][:-len(".jsonl")]) if logs else []})
-    try:
-        out += codex()
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
-        pass  # Codex's log isn't a stable format, and the Claude wheels should keep going without it
-    return sorted(out, key=lambda a: a["startedAt"] or 0) + grokbot()
+    return out
 
 
-# ---- Grok Bot: its bots run in the cloud, so all we can see is whether the app's Dock badge is lit -----
+# ---- Grok Bot, before any bot is connected: all we can see is whether the app's Dock badge is lit -----
 
 GROKBOT = "com.anysphere.sand"
 
@@ -184,12 +198,149 @@ def grokbot():
 
 def apps():
     """Where a job can go."""
-    out = [{"id": "claude", "name": "Claude Code"}]
+    out = [{"id": "claude", "name": "Claude Code"}] if DEMO or has_claude() else []
     if DEMO or shutil.which("codex"):
         out.append({"id": "codex", "name": "Codex"})
-    if DEMO or any(os.path.isdir(os.path.expanduser(p)) for p in ("/Applications/Grok Bot.app", "~/Applications/Grok Bot.app")):
+    mine = ["Researcher"] if DEMO else [b["name"] for b in link()["bots"]]
+    if mine:
+        out += [{"id": "bot:" + n, "name": n + " (Grok Bot)"} for n in mine]
+    elif any(os.path.isdir(os.path.expanduser(p)) for p in ("/Applications/Grok Bot.app", "~/Applications/Grok Bot.app")):
         out.append({"id": "grokbot", "name": "Grok Bot"})
     return out
+
+
+# ---- connected Grok Bots ----------------------------------------------------------
+# Jobs and answers go straight from here to the bot's own webhook. Bots can't reach this computer,
+# so they report to RELAY, a small server on your own Cloudflare account, and we collect from it.
+
+LINK = os.path.join(STORE, "grokbot.json")  # the relay's address and keys, and each bot's webhook
+HEARD = {"at": 0, "bots": {}}               # what the relay last told us, by lower-case bot name
+SENT = {}                                   # bot name: when we last woke it
+ANSWERED = set()                            # questions already on their way back
+BOT_LOCK = threading.Lock()
+
+
+def link():
+    return {"url": None, "bots": [], **(load(LINK) or {})}
+
+
+class Stay(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a):
+        return None  # a redirect would carry the key somewhere else
+
+
+def call(url, key, body=None, timeout=15):
+    """(status, reply). Status 0 means it couldn't be reached, None that it went quiet after we'd sent it."""
+    safe = ssl.create_default_context()
+    if not safe.get_ca_certs() and os.path.exists("/etc/ssl/cert.pem"):  # python.org's Python on a Mac starts with no certificates
+        safe.load_verify_locations("/etc/ssl/cert.pem")
+    ask = urllib.request.Request(url, None if body is None else json.dumps(body).encode(), {
+        "Authorization": "Bearer " + key, "Content-Type": "application/json", "User-Agent": "agent-wheels"})
+    try:
+        with urllib.request.build_opener(Stay, urllib.request.HTTPSHandler(context=safe)).open(ask, timeout=timeout) as res:
+            return res.status, res.read(1_000_000)
+    except urllib.error.HTTPError as e:
+        return e.code, b""
+    except urllib.error.URLError as e:
+        return (None if isinstance(e.reason, TimeoutError) else 0), b""
+    except (OSError, http.client.HTTPException):
+        return None, b""
+
+
+def relay(path, body=None):
+    at = link()
+    status, said = call(at["url"] + path, at["macKey"], body) if at["url"] else (0, b"")
+    return json.loads(said) if status == 200 else None
+
+
+def hear():
+    got = relay("/bots")
+    if got is None:
+        return False
+    t = time.time()
+    # Ages rather than times, so the two clocks don't have to agree.
+    HEARD.update(at=t, bots={b["name"].lower(): dict(b, at=t - b["age"] / 1000) for b in got["bots"]})
+    return True
+
+
+def follow():
+    while True:
+        try:
+            if link()["url"]:
+                hear()
+        except Exception:
+            pass  # a bad reply is the same as none: the wheels say so after a minute
+        time.sleep(5)
+
+
+def grok_bots():
+    out, t = [], time.time()
+    for b in link()["bots"]:
+        name = b["name"]
+        got, sent = HEARD["bots"].get(name.lower()), SENT.get(name, 0)
+        ask = waiting = None
+        since = got["at"] if got else None
+        if t - HEARD["at"] > 60:
+            status = "offline"
+        elif sent > (since or 0):
+            status, since = "sent" if t - sent < 300 else "unheard", sent
+        elif not got or got["state"] == "ready":
+            status = "ready"
+        elif got["state"] == "asking" and got.get("ask") and got["ask"]["id"] not in ANSWERED:
+            q = got["ask"]
+            status, waiting = "needs", "input needed"
+            ask = {"key": "bot-" + q["id"], "kind": "question", "questions": [
+                {"question": q["question"], "multi": False, "options": [{"label": c, "description": ""} for c in q["choices"]]}]}
+        elif got["state"] == "needs_approval":
+            status, waiting = "needs", "permission prompt"
+        elif got["state"] == "working":
+            status = "working" if t - since < 7200 else "unheard"
+        elif got["state"] in ("finished", "failed"):
+            status = "ready" if t - since > 43200 else "done" if got["state"] == "finished" else "failed"
+        else:
+            status = "unheard"
+        out.append({"id": "bot:" + name, "app": "grokbot", "cwd": None, "tty": None, "name": name, "folder": "", "status": status,
+                    "background": None, "waitingFor": waiting, "since": since * 1000 if since else None, "startedAt": None, "tokens": None,
+                    "context": DEFAULT_CONTEXT, "contextKnown": False, "helpers": [], **({"ask": ask} if ask else {})})
+    return out
+
+
+def wake(name, event):
+    """Start a run of the bot's routine. Returns what went wrong, if anything did."""
+    bot = next((b for b in link()["bots"] if b["name"] == name), None)
+    if not bot:
+        return "That bot isn't connected any more."
+    before = SENT.get(name)
+    SENT[name] = time.time()  # first, so a quick check-in counts as newer
+    status, _ = call(bot["hook"], bot["key"], dict(event, bot=name))
+    if status is not None and 200 <= status < 300:
+        return None
+    if before is None:
+        SENT.pop(name, None)
+    else:
+        SENT[name] = before
+    return {None: f"No reply from Grok Bot, so it may or may not have reached {name}. Check there before trying again.",
+            0: "Couldn't reach Grok Bot. Check your internet connection.", 401: "Grok Bot refused the key. Connect the bot again.",
+            403: "Grok Bot refused the key. Connect the bot again.", 404: "That webhook has gone. Connect the bot again.",
+            429: "Grok Bot has had too many runs this hour. Try again later."}.get(status, f"Grok Bot didn't start it. Check that {name}'s routine isn't paused.")
+
+
+def answer_bot(d):
+    qid = str(d.get("key"))[4:]
+    name, q = next(((b["name"], HEARD["bots"][b["name"].lower()]["ask"]) for b in link()["bots"]
+                    if (HEARD["bots"].get(b["name"].lower(), {}).get("ask") or {}).get("id") == qid), (None, None))
+    said = (d.get("answers") or {}).get(q["question"]) if q else None
+    with BOT_LOCK:
+        if not q or qid in ANSWERED:
+            return "That was already answered."
+        if not isinstance(said, str) or not said.strip() or len(said) > LONGEST:
+            return "That answer isn't complete."
+        ANSWERED.add(qid)
+    problem = wake(name, {"event": "answer", "question": q["question"], "answer": said})
+    if problem:
+        ANSWERED.discard(qid)
+        return problem
+    relay("/answered", {"id": qid})  # if this fails, the relay deletes the question itself within a day
 
 
 # ---- Codex sessions: a running Codex keeps its session log open, so that's how we find it -----
@@ -415,6 +566,8 @@ def offer(d):
 
 
 def answer(d):
+    if str(d.get("key")).startswith("bot-"):
+        return answer_bot(d)
     with LOCK:
         ask = ASKS.get(d.get("key"))
         if not ask or time.time() - ask["seen"] > 5:
@@ -515,7 +668,7 @@ def tty(pid):
 
 
 def open_chat(sid):
-    if sid == "grokbot":
+    if sid == "grokbot" or str(sid).startswith("bot:"):
         return None if subprocess.run(["open", "-b", GROKBOT], capture_output=True, timeout=30).returncode == 0 else "Couldn't open Grok Bot."
     where = next((a.get("tty") for a in STATE["agents"] if a["id"] == sid), None)
     if not where:
@@ -594,14 +747,15 @@ def add_job(d):
     # Control characters become spaces, so a job is always one plain line.
     text = " ".join("".join(c if c.isprintable() else " " for c in d["text"]).split())
     app = d.get("app") or "claude"
-    path = None if app == "grokbot" else next((p for p in places() if place_id(p) == d.get("place")), None)
+    cloud = app == "grokbot" or app.startswith("bot:")
+    path = None if cloud else next((p for p in places() if place_id(p) == d.get("place")), None)
     if not text or len(text) > LONGEST:
         return "Write the job in one line." if not text else "That job is too long."
     if app not in [a["id"] for a in apps()]:
         return "That app isn't on this computer."
     if app == "grokbot" and len(text) > 1000:
         return "Grok Bot takes up to 1,000 characters."
-    if not path and app != "grokbot":
+    if not path and not cloud:
         return "Pick a folder for it."
     with JOBS_LOCK:
         keep(jobs() + [{"id": uuid.uuid4().hex, "text": text, "path": path, "app": app}])
@@ -620,6 +774,10 @@ def start_job(d):
             return "That job has already started."
         if DEMO:
             DEMO_STARTED.append(dict(job, at=time.time()))
+        elif (job.get("app") or "").startswith("bot:"):
+            problem = wake(job["app"][4:], {"event": "job", "job": job["text"]})
+            if problem:
+                return problem
         elif sys.platform != "darwin":
             return "Starting jobs only works on a Mac for now."
         elif job.get("app") == "grokbot":
@@ -683,7 +841,7 @@ DEMO_ASKS = {
 
 
 DEMO_JOBS = [{"id": "d1", "text": "Reply to comments", "path": "/demo/social"}, {"id": "d2", "text": "Plan a week of meals", "path": "/demo/fitness"},
-             {"id": "d3", "text": "Find three cheap places for lunch", "path": "/demo/travel"}]
+             {"id": "d3", "text": "Find three cheap places for lunch", "path": None, "app": "bot:Researcher"}]
 DEMO_STARTED = []
 
 
@@ -710,8 +868,10 @@ def demo():
             agent("shop", "Checkout rebuild", "shop", state("shop"), 122_000, ("Cart page", "Database", "Tests")),
             agent("posts", "Next week's posts", "social", "working", 61_000, ("Trends", "Captions")),
             agent("gym", "Gym routine", "fitness", state("gym"), 18_000),
+            dict(agent("bot:Researcher", "Researcher", "", "working" if any(j.get("app") == "bot:Researcher" and t - j["at"] < 40 for j in DEMO_STARTED) else "ready", 0),
+                 app="grokbot", tokens=None, since=None),
             agent("trip", "Weekend in Lisbon", "travel", "background", 44_000, background={"count": 1, "seconds": 5400})] + [
-            agent(j["id"], j["text"], j["path"][6:], "working" if t - j["at"] < 40 else "idle", 9_000) for j in DEMO_STARTED if t - j["at"] < 90])
+            agent(j["id"], j["text"], j["path"][6:], "working" if t - j["at"] < 40 else "idle", 9_000) for j in DEMO_STARTED if j["path"] and t - j["at"] < 90])
         time.sleep(1)
 
 
@@ -797,6 +957,259 @@ def write_settings(path, cfg):
     save(target, cfg, mode)
 
 
+# ---- connecting a Grok Bot: wheels.py grokbot ------------------------------------
+
+ROUTINE = """Create a webhook routine called "Agent wheels" with exactly this instruction, then show me the routine:
+
+"This run was started by me, from my Agent wheels page. The request body says why. Its `bot` is your name: pass it as `bot` to every Agent wheels tool.
+If `event` is test: call check_in with state ready, and stop.
+If `event` is job: call check_in with state working, do what `job` says, then call check_in with state finished, or failed if you couldn't.
+If `event` is answer: `answer` is my reply to the `question` you asked earlier. Call check_in with state working, carry on with that work, then check_in as above.
+If you need a decision from me, call ask, then end the run. My answer starts a new one. If a step needs my approval in Grok Bot, call check_in with state needs_approval first.
+Put results in our chat, never in Agent wheels. Never put passwords or other secrets in a question. Ask for my approval exactly as you normally would." """
+
+
+def copy(text):
+    try:
+        return sys.platform == "darwin" and subprocess.run(["pbcopy"], input=text, text=True, timeout=5).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def put_online(at):
+    npx = shutil.which("npx")
+    if not npx:
+        sys.exit("This step needs Node.js, from nodejs.org. Install it and run this again.")
+    print("""Your bots run in the cloud and can't reach this computer, so they need somewhere to leave word.
+This puts a small server on your own Cloudflare account. The free plan is enough.
+It holds each bot's name and status, and a question until you answer it. Your jobs and answers don't go through it.
+
+Cloudflare's own tool, wrangler, does the work. It may open your browser to sign in or make an account.""")
+    input("Press Enter to go ahead, or Ctrl+C to stop. ")
+    folder = os.path.join(STORE, "relay")
+    save(os.path.join(folder, "wrangler.json"), {
+        "name": "agent-wheels", "main": "relay.js", "compatibility_date": "2026-12-01", "workers_dev": True, "preview_urls": False,
+        "vars": {"BOT_KEY": digest(at["botKey"]), "MAC_KEY": digest(at["macKey"])},  # only fingerprints of the keys leave this computer
+        "durable_objects": {"bindings": [{"name": "RELAY", "class_name": "Relay"}]},
+        "migrations": [{"tag": "v1", "new_sqlite_classes": ["Relay"]}]})
+    with open(os.path.join(folder, "relay.js"), "w", encoding="utf-8") as f:
+        f.write(RELAY)
+    said = os.path.join(folder, "deploy.log")
+    if os.path.exists(said):
+        os.unlink(said)
+    run = subprocess.run([npx, "--yes", "wrangler@4", "deploy"], cwd=folder, env=dict(os.environ, WRANGLER_OUTPUT_FILE_PATH=said))
+    where = None
+    try:
+        with open(said, encoding="utf-8") as f:
+            for line in f:
+                for t in json.loads(line).get("targets") or []:
+                    where = t if t.startswith("https://") else where
+    except (OSError, ValueError):
+        pass
+    if run.returncode or not where:
+        sys.exit("\nThat didn't finish, so nothing is connected yet. The message above says why. Run this again to retry.")
+    at["url"] = where.rstrip("/")
+    save(LINK, at)
+    print("\nWaiting for it to come online...")
+    for _ in range(60):
+        if relay("/bots") is not None:
+            return
+        time.sleep(3)
+    sys.exit("It's there but not answering yet. New Cloudflare addresses can take a few minutes. Run this again shortly.")
+
+
+def connect_grok():
+    if not sys.stdin.isatty():
+        sys.exit("Run this in a terminal yourself. It asks for keys that shouldn't pass through a chat.")
+    at = link()
+    if not at.get("botKey"):
+        at.update(botKey=secrets.token_urlsafe(32), macKey=secrets.token_urlsafe(32))
+        save(LINK, at)
+    if not at["url"]:
+        put_online(at)
+    elif relay("/bots") is None:
+        sys.exit("Can't reach your relay. Check your internet connection. To start over: python3 wheels.py grokbot remove")
+    if not at["bots"]:
+        print(f"""
+1. In the Grok Bot app, open Connect apps and choose Add a custom connector. Fill in:
+
+   Name         Agent wheels
+   Type         Remote HTTPS
+   Server URL   {at['url']}/mcp
+   HTTP header  Authorization
+""")
+        if copy("Bearer " + at["botKey"]):
+            print("   The header's value is on your clipboard. Paste it there, not into a chat.")
+        else:
+            print(f"   The header's value is: Bearer {at['botKey']}\n   Paste it there, not into a chat.")
+        input("   Then choose Add plugin, and press Enter here. ")
+    name = " ".join(input("\n2. Which bot is this for? Type its name: ").split())[:40]
+    if not name:
+        sys.exit("It needs a name.")
+    if copy(ROUTINE):
+        print(f"\n3. A message for {name} is on your clipboard. Paste it into your chat with {name} and send it.")
+    else:
+        print(f"\n3. Send this to {name}:\n\n{ROUTINE}\n")
+    print("   It makes a routine. Open that routine and find its Webhook section.")
+    hook = input("   Paste the webhook URL here: ").strip()
+    where = urllib.parse.urlsplit(hook)
+    if where.scheme != "https" and not (where.scheme == "http" and where.hostname in ("localhost", "127.0.0.1")):
+        sys.exit("That isn't a webhook URL. It should start with https://")
+    key = getpass.getpass("   Paste the key here (it stays hidden): ").strip()
+    key = key.split()[-1] if key else ""  # the app can also copy it as a whole "Authorization: Bearer ..." header
+    if not key or not key.isascii():
+        sys.exit("That key doesn't look right.")
+    old = at["bots"]
+    at["bots"] = [b for b in old if b["name"].lower() != name.lower()] + [{"name": name, "hook": hook, "key": key}]
+    save(LINK, at)
+    sent = time.time()
+    problem = wake(name, {"event": "test"})
+    if problem:
+        save(LINK, dict(at, bots=old))
+        sys.exit(problem)
+    print(f"\n4. Waiting for {name} to check in. If Grok Bot asks about Agent wheels, choose Always allow so it can report on its own.")
+    while time.time() - sent < 300:
+        time.sleep(3)
+        if hear() and HEARD["bots"].get(name.lower(), {}).get("at", 0) > sent - 2:
+            return print(f"\n{name} is connected. Open http://localhost:{PORT} and its wheel is there. Run this again to add another bot.")
+    print(f"\n{name} got the message but hasn't checked in. Look at your chat with it: it may be waiting for your approval.\nIts wheel will appear anyway, and starts working once it checks in.")
+
+
+def forget_grok():
+    if not link().get("botKey"):
+        sys.exit("No Grok Bots are connected.")
+    folder = os.path.join(STORE, "relay")
+    if link()["url"] and shutil.which("npx"):
+        print("This deletes the agent-wheels server from your Cloudflare account. Cloudflare's tool will ask you to confirm.")
+        if subprocess.run([shutil.which("npx"), "--yes", "wrangler@4", "delete"], cwd=folder).returncode:
+            sys.exit("That didn't finish, so nothing was changed here.")
+    os.unlink(LINK)
+    shutil.rmtree(folder, ignore_errors=True)
+    print("Your bots are disconnected here. In Grok Bot, delete the Agent wheels connector, and the Agent wheels routine in each bot.")
+
+
+# The relay. It speaks MCP to the bots at /mcp, both the 2026-07-28 version and the older ones with a handshake.
+RELAY = r"""import { DurableObject } from "cloudflare:workers";
+
+const DAY = 86400000, MODERN = "2026-07-28", LEGACY = ["2025-11-25", "2025-06-18", "2025-03-26"];
+const INFO = { name: "agent-wheels", version: "1.0.0" }, META = "io.modelcontextprotocol/";
+const STATES = ["working", "finished", "failed", "needs_approval", "ready"];
+const bot = { type: "string", description: "Your name, exactly as given in the run's request body." };
+const TOOLS = [
+  { name: "check_in", title: "Check in", description: "Tell the user's Agent wheels page what you are doing. It shows only your name and this state.",
+    inputSchema: { type: "object", properties: { bot, state: { type: "string", enum: STATES } }, required: ["bot", "state"], additionalProperties: false },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
+  { name: "ask", title: "Ask the user", description: "Ask the user one question on their Agent wheels page. End your run afterwards: the answer starts a new one. Never include passwords or other secrets.",
+    inputSchema: { type: "object", properties: { bot, question: { type: "string", maxLength: 2000 },
+      choices: { type: "array", items: { type: "string", maxLength: 200 }, maxItems: 6, description: "Short answers to pick from. The user can also type their own." } }, required: ["bot", "question"], additionalProperties: false },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false } },
+];
+
+export class Relay extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.sql = ctx.storage.sql;
+    this.sql.exec("CREATE TABLE IF NOT EXISTS bots (name TEXT PRIMARY KEY COLLATE NOCASE, state TEXT, at INTEGER, ask TEXT, qid TEXT)");
+  }
+  put(name, state, ask) {
+    const known = this.sql.exec("SELECT 1 FROM bots WHERE name = ?", name).toArray().length;
+    if (!known && this.sql.exec("SELECT count(*) AS n FROM bots").one().n >= 20) return false;
+    this.sql.exec("INSERT INTO bots VALUES (?, ?, ?, ?, ?) ON CONFLICT (name) DO UPDATE SET state = excluded.state, at = excluded.at, ask = excluded.ask, qid = excluded.qid",
+      name, state, Date.now(), ask ? JSON.stringify(ask) : null, ask ? ask.id : null);
+    return true;
+  }
+  async ask(name, question, choices) {
+    const ok = this.put(name, "asking", { id: crypto.randomUUID(), question, choices });
+    if (ok && !(await this.ctx.storage.getAlarm())) await this.ctx.storage.setAlarm(Date.now() + DAY);
+    return ok;
+  }
+  // A question nobody answered is deleted after a day.
+  async alarm() {
+    this.sql.exec("UPDATE bots SET state = 'expired', ask = NULL, qid = NULL WHERE ask IS NOT NULL AND at <= ?", Date.now() - DAY + 1000);
+    const next = this.sql.exec("SELECT min(at) AS at FROM bots WHERE ask IS NOT NULL").one().at;
+    if (next) await this.ctx.storage.setAlarm(next + DAY);
+  }
+  answered(id) {
+    this.sql.exec("UPDATE bots SET state = 'answered', ask = NULL, qid = NULL WHERE qid = ?", id);
+  }
+  list() {
+    const now = Date.now();
+    return this.sql.exec("SELECT name, state, at, ask FROM bots ORDER BY name").toArray()
+      .map((b) => ({ name: b.name, state: b.state, age: now - b.at, ask: b.ask ? JSON.parse(b.ask) : null }));
+  }
+}
+
+const clean = (v, most) => typeof v === "string" && v.trim() && v.length <= most ? v.trim() : null;
+
+async function use(relay, name, args) {
+  const who = clean(args?.bot, 40)?.split(/\s+/).join(" ");
+  if (!who) return ["Pass bot: your name, up to 40 characters.", true];
+  if (name === "check_in") {
+    if (!STATES.includes(args.state)) return ["Pass state: one of " + STATES.join(", ") + ".", true];
+    return (await relay.put(who, args.state, null)) ? ["Noted.", false] : ["There are already 20 bots here.", true];
+  }
+  const question = clean(args.question, 2000), choices = args.choices ?? [];
+  if (!question) return ["Pass question, up to 2,000 characters.", true];
+  if (!Array.isArray(choices) || choices.length > 6 || !choices.every((c) => clean(c, 200))) return ["Pass up to 6 choices, each up to 200 characters.", true];
+  if (!(await relay.ask(who, question, [...new Set(choices.map((c) => c.trim()))]))) return ["There are already 20 bots here.", true];
+  return ["Asked. End this run now. The answer will start a new one.", false];
+}
+
+const json = (body, status = 200) => Response.json(body, { status, headers: { "Cache-Control": "no-store" } });
+
+async function mcp(request, relay) {
+  if (request.method !== "POST") return new Response(null, { status: 405, headers: { Allow: "POST" } });
+  let m;
+  try { m = await request.json(); } catch { return json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Not JSON" } }, 400); }
+  if (!m || m.jsonrpc !== "2.0" || typeof m.method !== "string") return json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Send one JSON-RPC request" } }, 400);
+  if (m.id === undefined) return new Response(null, { status: 202 });
+  const fail = (code, message, status = 200, data) => json({ jsonrpc: "2.0", id: m.id, error: { code, message, ...(data && { data }) } }, status);
+  const header = request.headers.get("MCP-Protocol-Version"), asked = m.params?._meta?.[META + "protocolVersion"];
+  const modern = asked !== undefined;
+  if (modern) {
+    if (header !== asked) return fail(-32020, "MCP-Protocol-Version doesn't match the request", 400);
+    if (asked !== MODERN) return fail(-32022, "Unsupported protocol version", 400, { supported: [MODERN, ...LEGACY], requested: asked });
+    const plain = (v) => { const b = /^=\?base64\?(.*)\?=$/.exec(v ?? ""); try { return b ? new TextDecoder().decode(Uint8Array.from(atob(b[1]), (c) => c.charCodeAt(0))) : v; } catch { return null; } };
+    if (request.headers.get("Mcp-Method") !== m.method || (m.method === "tools/call" && plain(request.headers.get("Mcp-Name")) !== m.params.name))
+      return fail(-32020, "Mcp-Method or Mcp-Name doesn't match the request", 400);
+  }
+  const done = (result, cached) => json({ jsonrpc: "2.0", id: m.id, result: modern
+    ? { resultType: "complete", ...result, ...(cached && { ttlMs: 300000, cacheScope: "private" }), _meta: { [META + "serverInfo"]: INFO } } : result });
+  if (m.method === "server/discover" && modern) return done({ supportedVersions: [MODERN, ...LEGACY], capabilities: { tools: {} } }, true);
+  if (m.method === "initialize" && !modern) return done({ protocolVersion: LEGACY.includes(m.params?.protocolVersion) ? m.params.protocolVersion : LEGACY[0], capabilities: { tools: {} }, serverInfo: INFO });
+  if (m.method === "ping" && !modern) return done({});
+  if (m.method === "tools/list") return done({ tools: TOOLS }, true);
+  if (m.method === "tools/call") {
+    if (!TOOLS.some((t) => t.name === m.params?.name)) return fail(-32602, "Unknown tool");
+    const [text, isError] = await use(relay, m.params.name, m.params.arguments);
+    return done({ content: [{ type: "text", text }], isError });
+  }
+  return fail(-32601, "Method not found", modern ? 404 : 200);
+}
+
+// The server only knows fingerprints of the two keys: one for the bots, one for your computer.
+async function holds(request, print) {
+  const key = /^Bearer (\S+)$/i.exec(request.headers.get("Authorization") ?? "")?.[1] ?? "";
+  const got = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key)));
+  const want = Uint8Array.from(print.match(/../g), (h) => parseInt(h, 16));
+  return crypto.subtle.timingSafeEqual(got, want);
+}
+
+export default {
+  async fetch(request, env) {
+    const path = new URL(request.url).pathname, relay = env.RELAY.get(env.RELAY.idFromName("me"));
+    if (Number(request.headers.get("Content-Length") ?? 0) > 50000) return new Response("Too long", { status: 413 });
+    if (request.headers.has("Origin")) return new Response("Not for browsers", { status: 403 });
+    if (!(await holds(request, path === "/mcp" ? env.BOT_KEY : env.MAC_KEY))) return new Response("Not allowed", { status: 401 });
+    if (path === "/mcp") return mcp(request, relay);
+    if (path === "/bots" && request.method === "GET") return json({ bots: await relay.list() });
+    if (path === "/answered" && request.method === "POST") { await relay.answered(String((await request.json()).id)); return json({}); }
+    return new Response("Not found", { status: 404 });
+  },
+};
+"""
+
+
 # ---- web page ----------------------------------------------------------------
 
 class Handler(BaseHTTPRequestHandler):
@@ -835,11 +1248,11 @@ class Handler(BaseHTTPRequestHandler):
             if self.path.endswith("?looking"):
                 LOOKED["at"] = time.time()
             here = self.local()  # opening a Terminal tab only helps on this computer
-            agents = [dict({k: v for k, v in a.items() if k not in ("tty", "cwd")}, place=place_id(a["cwd"]) if a.get("cwd") else None,
+            agents = [dict({k: v for k, v in a.items() if k not in ("tty", "cwd")}, place=place_id(a["cwd"]) if a.get("cwd") else a["id"],
                            canOpen=bool(here and (a.get("tty") or a.get("app") == "grokbot"))) for a in with_asks(STATE["agents"])]
             body = dict(STATE, agents=agents, now=time.time(), demo=DEMO, canStart=here, alerts=alerts_on(), phones=len(load(DEVICES, [])),
                         jobs=[{"id": j["id"], "text": j["text"], "app": j.get("app") or "claude",
-                               "place": place_id(j["path"]) if j["path"] else None, "folder": place_name(j["path"]) if j["path"] else ""} for j in jobs()],
+                               "place": place_id(j["path"]) if j["path"] else j.get("app"), "folder": place_name(j["path"]) if j["path"] else ""} for j in jobs()],
                         apps=apps() if here else [],
                         places=[{"id": place_id(p), "name": place_name(p)} for p in places()] if here else [], usage=load(os.path.join(STORE, "usage.json")))
             if DEMO:
@@ -946,13 +1359,13 @@ footer{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px 36px;
 footer h2{margin:0 0 4px;font-size:17px}footer h2 span{font-weight:400}footer ul{list-style:none;margin:0;padding:0}footer li{display:flex;align-items:center;gap:6px;min-height:44px}footer li span{flex:1;line-height:1.2;overflow-wrap:anywhere}
 footer li button{padding:0 10px;font-size:15px;background:none;color:var(--ink);text-decoration:underline;text-underline-offset:3px}.no{opacity:.8}
 [hidden]{display:none!important}
-#add{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;gap:6px;margin:8px 0}#add input,#add select{height:44px;padding:0 12px;border:2px solid var(--off);border-radius:8px;background:var(--zone);color:var(--ink);font:16px "IBM Plex Sans Condensed","Arial Narrow",sans-serif}#add input{grid-column:1/-1}#add :is(input,select):focus{outline:0;border-color:var(--ink)}#add button{border-radius:8px}#add select[hidden]+button{grid-column:3}#qs button{padding:0;min-height:0;margin-left:8px;background:none;color:var(--ink);text-decoration:underline;text-underline-offset:3px}#qs{margin:8px 0 0;font-weight:600}#q{max-height:176px;overflow:auto}
+#add{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;gap:6px;margin:8px 0}#add input,#add select{height:44px;padding:0 12px;border:2px solid var(--off);border-radius:8px;background:var(--zone);color:var(--ink);font:16px "IBM Plex Sans Condensed","Arial Narrow",sans-serif}#add input{grid-column:1/-1}#add :is(input,select):focus{outline:0;border-color:var(--ink)}#add button{border-radius:8px}#add select[hidden]+button{grid-column:3}#add select:has(+[hidden]){grid-column:1/3}#qs button{padding:0;min-height:0;margin-left:8px;background:none;color:var(--ink);text-decoration:underline;text-underline-offset:3px}#qs{margin:8px 0 0;font-weight:600}#q{max-height:176px;overflow:auto}
 @media(max-width:960px){footer{grid-template-columns:repeat(2,minmax(0,1fr))}.go{grid-column:1/-1}}
 @media(max-width:640px){footer{grid-template-columns:minmax(0,1fr)}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 </style></head><body>
 <header><div><h1 id="sum">Agent wheels</h1><p id="sub" role="status">Connecting&hellip;</p></div><div id="side"><div id="use"></div><div id="set" hidden><button id="al"></button><button id="ph">Connect a phone</button><button id="fg" hidden>Disconnect phones</button></div><p id="hs" role="status" hidden></p></div></header>
-<main id="stage"><svg id="svg" aria-label="Your sessions, drawn as wheels driven by your pedals"></svg><p id="none" hidden>No Claude Code or Codex sessions are open on this computer. Start one and its wheel appears here.</p>
+<main id="stage"><svg id="svg" aria-label="Your sessions, drawn as wheels driven by your pedals"></svg><p id="none" hidden>Nothing is open on this computer. Start a Claude Code or Codex session and its wheel appears here.</p>
 <div id="card" tabindex="-1" role="dialog" aria-label="Wheel details"><button id="shut" aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6L18 18M18 6L6 18"/></svg></button><h2 id="cn"></h2><p class="s" id="cs"></p><p id="cd"></p><div class="cx" id="cx"><span id="ct"></span><i><b id="cb"></b></i></div><div id="act"></div><p id="say" role="status" hidden></p></div></main>
 <footer><div class="go"><button id="hold" disabled>Pedal</button><p id="nx"></p><small><svg class="key" viewBox="0 0 24 24" aria-hidden="true"><circle class="tire" cx="12" cy="12" r="9" stroke-width="6"/><circle class="tok" cx="12" cy="12" r="9" stroke-width="3.6" pathLength="100" stroke-dasharray="60 200" transform="rotate(-90 12 12)"/></svg>Yellow line: how full that agent's memory is.</small></div>
 <section><h2>Up next <span id="qn"></span></h2><form id="add" hidden><input id="new" aria-label="Add a job" placeholder="Add a job" autocomplete="off" maxlength="4000"><select id="ap" aria-label="Which agent should do it"></select><select id="who" aria-label="Which folder is it for"></select><button>Add</button></form><ul id="q"></ul><p id="qs" role="status" hidden></p></section>
@@ -963,15 +1376,20 @@ const $=i=>document.getElementById(i),svg=$('svg'),stage=$('stage'),card=$('card
 // leads = sessions, each with its helpers in .hs. all = every wheel. Wheels keep their object between updates, so they keep turning.
 const you={x:0,y:0,a:.6,v:0};let leads=[],all=[],nodes=new Map(),shape=null,tall=false,ready=false,online=false,now=0,turn=0,open=null,pinned=false,timer,listed='',drawn='',pick=null,sent='',queue=[],spots=[],tools=[],tooled='',canStart=false,alerts=true,starting=false,queued='',spotted='';const KEY='__PAGE_KEY__';
 const WAIT={'permission prompt':'Needs your OK','input needed':'Question for you'};
+const RESTING=new Set(['quiet','ready','offline']),cloud=j=>j.app==='grokbot'||j.app.startsWith('bot:');
 const span=s=>{const m=Math.max(1,Math.round(s/60));return m<60?m+'m':m<1440?`${Math.floor(m/60)}h ${m%60}m`:`${Math.floor(m/1440)}d ${Math.floor(m%1440/60)}h`};
 const behind=a=>{const n=a.background?.count;return n>1?`${n} commands are`:'A command is'};
 const look=a=>a.helper?{k:'go',s:'Helping',d:`Working for ${a.p.name}.`}:{
  working:{k:'go',s:'Working',d:'Busy right now. It will stop when it finishes or needs you.'},
- needs:{k:'need',s:WAIT[a.waitingFor]||'Needs you',d:a.app==='codex'?'Codex stopped to ask your permission. Open the chat to answer it.':a.ask?(a.ask.kind==='question'?'Stopped until you answer. Pick a reply and the wheel turns.':'Stopped until you say yes or no.'):'Stopped until you answer. Reply in that session, or from the Claude app if Remote Control is on.'},
+ needs:{k:'need',s:WAIT[a.waitingFor]||'Needs you',d:a.app==='grokbot'&&!a.ask?'It needs your approval inside Grok Bot. Open the app to give it.':a.app==='codex'?'Codex stopped to ask your permission. Open the chat to answer it.':a.ask?(a.ask.kind==='question'?'Stopped until you answer. Pick a reply and the wheel turns.':'Stopped until you say yes or no.'):'Stopped until you answer. Reply in that session, or from the Claude app if Remote Control is on.'},
  failed:{k:'need',s:'Failed',d:'It hit an error and stopped. Open that session to see what happened.'},
  done:{k:'idle',s:'Finished',d:'The job is done and ready to check.'},
  unread:{k:'idle',s:'New activity',d:'One of your bots has something new for you. Open the app to see it.'},
  quiet:{k:'idle',s:'Nothing new',d:'Your bots run in the cloud, so this can only show when one of them has something new for you.'},
+ ready:{k:'idle',s:'Ready',d:'Connected and waiting for a job. Add one to Up next.'},
+ sent:{k:'idle',s:'Waking up',d:'It has the message. The wheel turns when it checks in.'},
+ unheard:{k:'idle',s:'Gone quiet',d:"It hasn't reported back for a while. Open Grok Bot to see where it got to."},
+ offline:{k:'idle',s:"Can't check",d:"Can't reach the server your bots report to, so this may be out of date."},
  stopped:{k:'idle',s:'Stopped',d:'This session was stopped.'},
  background:{k:'idle',s:'Your turn',d:`Finished its last reply. ${behind(a)} still running in the background${a.background?.seconds?', going for '+span(a.background.seconds):''}.`},
  idle:{k:'idle',s:'Your turn',d:'Finished its last reply and has nothing to do until you send something.'}}[a.status];
@@ -1018,30 +1436,30 @@ function build(){const w=stage.clientWidth;if(!w)return;tall=w<700;arrange();
 function paint(){if(!ready)return;
  for(const a of all){const s=look(a),e=a.el,bn=a.status==='background'?`${a.background?.count||1} in background`:'';
   e.setAttribute('class','w '+s.k+(a.helper?' hp':'')+(bn?' back':'')+(open===a?' on':''));
-  put(e.querySelector('.nm'),cut(a.name,a.helper?(tall?10:13):21));put(e.querySelector('.st'),a.helper?'':(a.app==='codex'?'Codex: ':'')+s.s);put(e.querySelector('.bn'),bn);
-  e.setAttribute('aria-label',`${a.name}, ${a.app==='codex'?'Codex, ':''}${s.s}${bn?', '+bn:''}`);e.querySelector('.tok').setAttribute('stroke-dasharray',pct(a)+' 200')}
- const n=leads.filter(a=>a.status!=='quiet').length;put($('sum'),n?`${n} session${n>1?'s':''} on the go`:'Nothing running');$('none').hidden=leads.length>0||!online;
+  put(e.querySelector('.nm'),cut(a.name,a.helper?(tall?10:13):21));put(e.querySelector('.st'),a.helper?'':(a.app==='codex'?'Codex: ':a.id.startsWith('bot:')?'Grok: ':'')+s.s);put(e.querySelector('.bn'),bn);
+  e.setAttribute('aria-label',`${a.name}, ${a.app==='codex'?'Codex, ':a.id.startsWith('bot:')?'Grok Bot, ':''}${s.s}${bn?', '+bn:''}`);e.querySelector('.tok').setAttribute('stroke-dasharray',pct(a)+' 200')}
+ const n=leads.filter(a=>!RESTING.has(a.status)).length;put($('sum'),n?`${n} session${n>1?'s':''} on the go`:'Nothing running');$('none').hidden=leads.length>0||!online;
  const N=nextUp();put($('hold'),N.l);put($('nx'),N.d);$('hold').disabled=!N.f;lists();jobs()}
 
 // One pedal = the next useful thing: a stuck session first, then the next job, then finished work to check.
 // A job waits while a session is busy in its folder, so two agents don't edit the same files. Its Start button skips the wait.
-const taken=j=>j.place&&leads.some(a=>a.place===j.place&&(a.status==='working'||a.status==='needs')),ripe=()=>queue.find(j=>!taken(j));
-const stuck=()=>leads.filter(a=>look(a).k==='need'),finished=()=>leads.filter(a=>look(a).k==='idle'&&a.status!=='quiet').sort((a,b)=>(b.since||0)-(a.since||0));
+const taken=j=>j.place&&leads.some(a=>a.place===j.place&&['working','needs','sent'].includes(a.status)),ripe=()=>queue.find(j=>!taken(j));
+const stuck=()=>leads.filter(a=>look(a).k==='need'),finished=()=>leads.filter(a=>look(a).k==='idle'&&!RESTING.has(a.status)&&a.status!=='sent').sort((a,b)=>(b.since||0)-(a.since||0));
 function nextUp(){const pick=l=>l[turn%l.length],need=stuck(),fin=finished();
  if(!online)return{l:'Not connected',d:''};
  if(need.length){const a=pick(need);return{l:'Pedal: answer '+cut(a.name,24),d:look(a).s+(a.ask?'. Pick a reply and the wheel turns.':'. Open it to see what it needs.'),f:()=>see(a)}}
  const j=canStart&&ripe();if(starting)return{l:'Starting\u2026',d:'Its wheel appears in a few seconds.'};
- if(j)return{l:'Pedal: start next job',d:`Starts \u201c${cut(j.text,60)}\u201d ${j.app==='grokbot'?'in Grok Bot':`in ${j.folder}`}${j.app==='codex'?' with Codex':''}.`,f:()=>start(j)};
+ if(j)return{l:'Pedal: start next job',d:`Starts \u201c${cut(j.text,60)}\u201d ${j.app==='grokbot'?'in Grok Bot':cloud(j)?'with '+j.app.slice(4):`in ${j.folder}`}${j.app==='codex'?' with Codex':''}.`,f:()=>start(j)};
  if(fin.length){const a=pick(fin);return{l:'Pedal: check '+cut(a.name,24),d:a.status==='unread'?'Nothing is stuck. One of your bots has something new.':'Nothing is stuck. This one is waiting for its next message.',f:()=>see(a)}}
- return leads.some(a=>a.status!=='quiet')?{l:'Everyone is busy',d:'Nothing needs you. Go and get a coffee.'}:{l:'Nothing to pedal',d:'Start a Claude session and its wheel appears here.'}}
-const note=(t,back)=>{$('qs').hidden=!t;$('qs').replaceChildren(t||'');if(back)$('qs').append(mk('button','Put it back','',back))},label=j=>tools.find(t=>t.id===j.app)?.name||'';
+ return leads.some(a=>!RESTING.has(a.status))?{l:'Everyone is busy',d:'Nothing needs you. Go and get a coffee.'}:{l:'Nothing to pedal',d:'Add a job to Up next, or start a session, and its wheel appears here.'}}
+const note=(t,back)=>{$('qs').hidden=!t;$('qs').replaceChildren(t||'');if(back)$('qs').append(mk('button','Put it back','',back))},label=j=>tools.find(t=>t.id===j.app)?.name||(j.app==='grokbot'?'Grok Bot':j.app.replace('bot:',''));
 async function start(j){if(starting)return;starting=true;note('');paint();const bad=await post('start',{id:j.id});if(!bad){queue=queue.filter(q=>q!==j);you.v=5}
  if(!bad&&j.app==='grokbot')note("It's in Grok Bot's message box, ready for you to send. If it isn't, set a primary Bot in the app first.",async()=>{note(await post('job',{text:j.text,app:j.app}));refresh()});
- else note(bad||'Opened in a new Terminal window. If no wheel appears, it may be asking you to trust that folder.');setTimeout(()=>{starting=false;paint()},bad?0:2500);paint()}
+ else note(bad||cloud(j)?bad||`Sent to ${j.app.slice(4)}.`:'Opened in a new Terminal window. If no wheel appears, it may be asking you to trust that folder.');setTimeout(()=>{starting=false;paint()},bad?0:2500);paint()}
 function jobs(){const key=JSON.stringify([queue,queue.map(taken),canStart,starting]);if(key!==queued){queued=key;$('qn').textContent=queue.length||'';$('add').hidden=!canStart;
-  $('q').replaceChildren(...(queue.length?queue.map(j=>{const li=mk('li'),n=mk('span',j.text);n.append(mk('small',(j.app==='claude'?j.folder:j.folder?label(j)+' in '+j.folder:label(j))+(taken(j)?', waiting for the session there':'')));li.append(n);
+  $('q').replaceChildren(...(queue.length?queue.map(j=>{const li=mk('li'),n=mk('span',j.text);n.append(mk('small',(j.app==='claude'?j.folder:j.folder?label(j)+' in '+j.folder:label(j))+(taken(j)?cloud(j)?', waiting for it to finish':', waiting for the session there':'')));li.append(n);
    if(canStart){const b=mk('button','Start','',()=>start(j)),x=mk('button','Remove','',async()=>{const bad=await post('drop',{id:j.id});if(!bad)queue=queue.filter(q=>q!==j);note(bad);paint()});b.disabled=starting;b.setAttribute('aria-label','Start '+j.text);x.setAttribute('aria-label','Remove '+j.text);li.append(b,x)}return li}):[mk('li','Add a job and the pedal starts it when nothing is stuck.','no')]))}
- const g=JSON.stringify(tools);if(g!==tooled&&document.activeElement!==$('ap')){tooled=g;$('ap').replaceChildren(...tools.map(p=>{const o=mk('option',p.name);o.value=p.id;return o}));$('ap').hidden=tools.length<2;$('ap').onchange=()=>$('who').hidden=$('ap').value==='grokbot';$('ap').onchange()}
+ const g=JSON.stringify(tools);if(g!==tooled&&document.activeElement!==$('ap')){tooled=g;$('ap').replaceChildren(...tools.map(p=>{const o=mk('option',p.name);o.value=p.id;return o}));$('ap').hidden=tools.length<2;$('ap').onchange=()=>$('who').hidden=cloud({app:$('ap').value});$('ap').onchange()}
  const k=JSON.stringify(spots);if(k!==spotted&&document.activeElement!==$('who')){spotted=k;const was=$('who').value;$('who').replaceChildren(...spots.map(p=>{const o=mk('option',p.name);o.value=p.id;return o}));if(spots.some(p=>p.id===was))$('who').value=was}}
 $('add').onsubmit=async e=>{e.preventDefault();const text=$('new').value.trim();if(!text)return;const bad=await post('job',{text,app:$('ap').value,place:$('who').value});note(bad);if(!bad){$('new').value='';await refresh()}};
 const say=t=>{$('hs').hidden=!t;put($('hs'),t||'')};
@@ -1063,7 +1481,7 @@ function usage(u){const e=$('use');e.replaceChildren();
  line('small',now-u.at<90?'Updated just now':`Updated ${span(now-u.at)} ago`)}
 
 function fill(){const a=open,s=look(a),more=a.hs?.length<a.helpers?.length?` ${a.helpers.length-a.hs.length} more helpers are not drawn.`:'';
- put($('cn'),a.name);put($('cs'),s.s);$('cs').className='s '+s.k;put($('cd'),s.d+more+(a.folder?` Folder: ${a.folder}.`:'')+(a.app==='codex'?' Running in Codex.':''));
+ put($('cn'),a.name);put($('cs'),s.s);$('cs').className='s '+s.k;put($('cd'),s.d+more+(a.folder?` Folder: ${a.folder}.`:'')+(a.app==='codex'?' Running in Codex.':a.id.startsWith('bot:')?' One of your Grok Bots.':''));
  $('cx').hidden=a.tokens==null;if(a.tokens!=null)put($('ct'),`${fmt(a.tokens)} of ${a.contextKnown?'':'about '}${fmt(a.context)} tokens in memory${pct(a)>85?', nearly full':''}`);$('cb').style.width=pct(a)+'%';actions(a)}
 const mk=(tag,text,cls,fn)=>{const e=document.createElement(tag);if(text)e.textContent=text;if(cls)e.className=cls;if(fn)e.onclick=fn;return e};
 const tell=t=>{$('say').hidden=!t;put($('say'),t||'')};
@@ -1146,12 +1564,17 @@ def main():
         return run_job(sys.argv[2])
     if cmd in ("setup", "unsetup"):
         return setup(remove=cmd == "unsetup")
+    if cmd == "grokbot":
+        try:
+            return forget_grok() if sys.argv[2:] == ["remove"] else connect_grok()
+        except (KeyboardInterrupt, EOFError):
+            sys.exit("\nStopped. Run it again to carry on from here.")
     if cmd not in ("run", "demo"):
         sys.exit(__doc__)
     global DEMO
     DEMO = cmd == "demo"
-    if not DEMO:
-        claude_bin()
+    if not DEMO and not has_claude() and len(apps()) == 0:
+        sys.exit("Can't find Claude Code, Codex or Grok Bot on this computer. To look around anyway: python3 wheels.py demo")
     try:
         server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     except OSError as e:
@@ -1162,6 +1585,8 @@ def main():
     if not DEMO and not load(TOKEN):
         save(TOKEN, secrets.token_hex(16))
     threading.Thread(target=demo if DEMO else poll, daemon=True).start()
+    if not DEMO:
+        threading.Thread(target=follow, daemon=True).start()
     print(f"Wheels are at http://localhost:{PORT}  (Ctrl+C to stop)")
     try:
         server.serve_forever()

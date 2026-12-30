@@ -29,7 +29,7 @@ Set up Agent wheels for me from https://github.com/keerthanenr/agent-wheels.
 Read the README and wheels.py first, and tell me what setup changes before you run it.
 ```
 
-It's one Python file with nothing to install. It needs Python 3.9+ and [Claude Code](https://claude.com/claude-code). Keep the file where it is after `setup`, because Claude Code runs it from there. `python3 wheels.py unsetup` takes it out again.
+It's one Python file with nothing to install. It needs Python 3.9+ and at least one of [Claude Code](https://claude.com/claude-code), Codex or Grok Bot. Keep the file where it is after `setup`, because Claude Code runs it from there. `python3 wheels.py unsetup` takes it out again.
 
 ## What you see
 
@@ -48,7 +48,7 @@ On a Mac, **Open chat** brings that session's Terminal tab to the front.
 
 ## Up next
 
-Add jobs to a list and pick who does each one: Claude Code, Codex or Grok Bot. When nothing is stuck, the pedal starts the next one. Claude Code and Codex jobs open as normal sessions in a new Terminal window, in the folder you pick. Grok Bot jobs land in its message box for you to send. They use your plans as usual.
+Add jobs to a list and pick who does each one: Claude Code, Codex or Grok Bot. When nothing is stuck, the pedal starts the next one. Claude Code and Codex jobs open as normal sessions in a new Terminal window, in the folder you pick. Grok Bot jobs go straight to a bot you've connected. They use your plans as usual.
 
 A job waits while another session is busy in its folder, so two agents don't edit the same files. Start skips the wait. Jobs are saved in `~/.wheels/jobs.json`. Starting them needs a Mac.
 
@@ -62,7 +62,31 @@ Codex sessions get wheels too, named after their folder. After `setup`, Codex as
 
 ## Grok Bot
 
-If the Grok Bot app is open on your Mac, it gets one wheel. Its bots run in the cloud and there's no public way to list them, so the wheel only shows whether the app's Dock badge says there's something new. It can't show which bot, or whether one is working. Sending a job uses Grok Bot's [official link](https://docs.grok.com/grok-bot/deep-links), which needs a primary Bot.
+Each Grok Bot you connect gets its own wheel. The pedal sends it jobs, its wheel turns red when it has a question, and you answer from the page.
+
+```
+python3 wheels.py grokbot
+```
+
+It walks you through it, and you run it again for each extra bot. You need the Grok Bot app, [Node.js](https://nodejs.org) and a Cloudflare account. The free plan is enough. Run it in your own terminal, since it asks for a key.
+
+**How it connects**
+
+```
+your Mac  -- jobs and answers -->  the bot's own webhook
+your Mac  <-- status, questions --  your Cloudflare server  <-- the bot (MCP)
+```
+
+Bots run in the cloud and can't reach your Mac, so they leave word on a small server on your own Cloudflare account. Its code is the `RELAY` part of `wheels.py`. It holds each bot's name and state, and a question until you answer it or a day passes. Jobs and answers don't go through it, and it only stores fingerprints of its keys.
+
+**Good to know**
+
+- Each job and each answer starts a run, which uses your Grok Bot plan.
+- A wheel shows what the bot reports. If it forgets to check in, the wheel says "Gone quiet".
+- Results stay in your chat with the bot. When a step needs your approval, the wheel turns red and you approve it in Grok Bot.
+- To disconnect and delete the server: `python3 wheels.py grokbot remove`
+
+Without this step, you get one wheel for the whole app that shows whether its Dock badge says there's something new, and jobs land in its message box for you to send.
 
 Grok Build, the terminal agent, isn't supported yet.
 
@@ -79,6 +103,7 @@ Install [Tailscale](https://tailscale.com) on both, run `tailscale serve --bg 87
 
 ## Privacy and safety
 
+- If you connect a Grok Bot, its name, state and any open question pass through your own Cloudflare server, and your jobs and answers go to Grok Bot. The keys are kept in `~/.wheels/grokbot.json`, readable only by you.
 - The server only listens on your own computer. Phones only get in through Tailscale, after pairing. The page loads one font from Google Fonts and sends nothing else out.
 - The page shows session titles, folder names, subagent names, status and token counts. It also shows the jobs you add to Up next. The only chat content it shows is the question or permission request that a session is stuck on. That stays in memory and isn't saved.
 - Other websites can't read the page or send answers. **Other programs running as you on the same computer can**, including an agent, so treat it like an unlocked terminal.
@@ -89,7 +114,7 @@ Install [Tailscale](https://tailscale.com) on both, run `tailscale serve --bg 87
 - Tested on macOS with Claude Code 2.1.358. An earlier, view-only version ran on Linux.
 - Open chat only works with Apple's Terminal app.
 - Codex approvals and phone access are new and lightly tested.
-- Apart from the Grok Bot badge, it only sees sessions on this computer, not claude.ai chats or cloud sessions.
+- Apart from Grok Bots, it only sees sessions on this computer, not claude.ai chats or cloud sessions.
 - Session status and transcripts aren't a stable format, so a Claude Code update could break parts of it.
 
 ## Contributing
