@@ -1,24 +1,27 @@
 #!/usr/bin/env python3
-"""Agent wheels: every Claude Code session on this computer, drawn as a spinning wheel.
+"""Agent wheels: every Claude Code and Codex session on this computer, drawn as a spinning wheel.
 
   python3 wheels.py            start it, then open http://localhost:8799
   python3 wheels.py demo       try it with made-up sessions, without touching Claude Code
   python3 wheels.py setup      also show Max plan usage, and answer stuck sessions from the page
-                               (adds a status line and a PermissionRequest hook to Claude Code)
-  python3 wheels.py unsetup    take both out again
+                               (adds a status line and a PermissionRequest hook to Claude Code,
+                               and a PermissionRequest hook to Codex if you have it)
+  python3 wheels.py unsetup    take them out again
 
 It listens on this computer only. The page gets names, folders, status and token counts,
 and the jobs you add to Up next, which are kept in ~/.wheels/jobs.json.
 The one piece of chat it shows is what a stuck session is asking you: the question and its
 choices, or what it wants permission to do. That stays in memory and is never saved.
 """
-import errno, glob, hashlib, hmac, http.client, json, os, secrets, shlex, shutil, subprocess, sys, tempfile, threading, time, uuid
+import datetime, errno, glob, hashlib, hmac, http.client, json, os, secrets, shlex, shutil, subprocess, sys, tempfile, threading, time, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("WHEELS_PORT", "8799"))
 CONFIG = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
 STORE = os.environ.get("WHEELS_HOME") or os.path.expanduser("~/.wheels")
 SETTINGS = os.path.join(CONFIG, "settings.json")
+CODEX = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
+PREFS = os.path.join(STORE, "settings.json")
 DEFAULT_CONTEXT = 1_000_000  # used until the status line reports the real size
 
 
@@ -152,7 +155,193 @@ def snapshot():
             "since": own.get("statusUpdatedAt"), "startedAt": s.get("startedAt"), "tokens": used,
             "context": size or DEFAULT_CONTEXT, "contextKnown": bool(size),
             "helpers": helpers(logs[0][:-len(".jsonl")]) if logs else []})
+    try:
+        out += codex()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+        pass  # Codex's log isn't a stable format, and the Claude wheels should keep going without it
     return sorted(out, key=lambda a: a["startedAt"] or 0)
+
+
+# ---- Codex sessions: a running Codex keeps its session log open, so that's how we find it -----
+
+FLAGS = {}  # session id: when Codex last asked for approval, from its PermissionRequest hook
+
+
+def open_files(pids):
+    """{pid: (working folder, [session logs])}"""
+    out = {p: (None, []) for p in pids}
+    if os.path.isdir("/proc/self/fd"):
+        for p in pids:
+            names = [os.path.realpath(f) for f in glob.glob(f"/proc/{p}/fd/*")]
+            out[p] = (os.path.realpath(f"/proc/{p}/cwd"), names)
+    else:
+        run = subprocess.run(["lsof", "-a", "-p", ",".join(pids), "-Fpfn"], capture_output=True, text=True, errors="replace", timeout=15)
+        pid = fd = None
+        for line in run.stdout.splitlines():
+            if line[0] == "p":
+                pid = line[1:]
+            elif line[0] == "f":
+                fd = line[1:]
+            elif line[0] == "n" and pid in out:
+                if fd == "cwd":
+                    out[pid] = (line[1:], out[pid][1])
+                else:
+                    out[pid][1].append(line[1:])
+    return {p: (cwd, sorted({n for n in names if os.path.basename(n).startswith("rollout-") and n.endswith(".jsonl")}))
+            for p, (cwd, names) in out.items()}
+
+
+def stamp(o):
+    return datetime.datetime.fromisoformat(o["timestamp"].replace("Z", "+00:00")).timestamp()
+
+
+def codex_log(path):
+    """Status, tokens and context size from the end of a Codex log. Never the messages."""
+    got = {"status": None, "since": None, "tokens": None, "context": None, "output": 0}
+    for size in (400_000, 8_000_000):
+        for o in tail(path, size):
+            body = o.get("payload") if isinstance(o.get("payload"), dict) else {}
+            kind = body.get("type") or ""
+            if kind.endswith("_output"):
+                got["output"] = max(got["output"], stamp(o))
+            if kind == "token_count" and body.get("info") and got["tokens"] is None:
+                got["tokens"] = (body["info"].get("last_token_usage") or {}).get("total_tokens")
+                got["context"] = body["info"].get("model_context_window")
+            if kind in ("task_started", "task_complete", "turn_aborted") and not got["status"]:
+                got.update(status="working" if kind == "task_started" else "idle", since=stamp(o) * 1000)
+            if got["status"] and got["tokens"] is not None:
+                return got
+        if got["status"]:
+            break
+    return got
+
+
+def codex():
+    rows = subprocess.run(["ps", "-axo", "pid=,tty=,comm="], capture_output=True, text=True, errors="replace", timeout=5).stdout.splitlines()
+    pids = [r[0] for r in (row.split(None, 2) for row in rows)
+            if len(r) == 3 and os.path.basename(r[2].strip()) == "codex" and not r[1].startswith("?")]
+    if not pids:
+        return []
+    out = []
+    for pid, (cwd, logs) in open_files(pids).items():
+        mine, others = None, []
+        for log in sorted(logs, key=os.path.getmtime):
+            with open(log, encoding="utf-8") as f:
+                meta = json.loads(f.readline())["payload"]
+            if isinstance(meta.get("source"), str):
+                mine = (log, meta)
+            elif time.time() - os.path.getmtime(log) < 900:
+                others.append((log, meta))
+        got = codex_log(mine[0]) if mine else {"status": None, "since": None, "tokens": None, "context": None, "output": 0}
+        sid = mine[1]["id"] if mine else "codex-" + pid
+        cwd = (mine and mine[1].get("cwd")) or cwd or ""
+        # Approved commands clear the flag once their output arrives.
+        asked = got["status"] == "working" and FLAGS.get(sid, 0) > max(got["output"], got["since"] / 1000)
+        out.append({
+            "id": sid, "app": "codex", "cwd": cwd, "tty": tty(pid) if sys.platform == "darwin" else None,
+            "name": os.path.basename(cwd) or "Codex",  # Codex's own title is your first message, so it stays off the page
+            "folder": os.path.basename(cwd),
+            "status": "needs" if asked else got["status"] or "idle", "background": None,
+            "waitingFor": "permission prompt" if asked else None, "since": got["since"],
+            "startedAt": stamp(mine[1]) * 1000 if mine else time.time() * 1000, "tokens": got["tokens"],
+            "context": got["context"] or 272_000, "contextKnown": bool(got["context"]),
+            "helpers": [{"id": m["id"], "name": m.get("agent_nickname") or "Helper", "tokens": codex_log(l)["tokens"]} for l, m in others]})
+    return out
+
+
+def codex_hook():
+    """Codex waits for this before it shows its own prompt, so tell the page and get out of the way."""
+    d = json.load(sys.stdin)
+    with open(TOKEN, encoding="utf-8") as f:
+        key = json.load(f)
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=1)
+    c.request("POST", "/flag", json.dumps({"session": d["session_id"]}), {"Content-Type": "application/json", "X-Wheels": key})
+    c.getresponse().read()
+
+
+# ---- a Mac alert when a wheel turns red ------------------------------------------
+
+STUCK, LOOKED = {}, {"at": 0}
+ALERT = """on run argv
+display notification (item 2 of argv) with title (item 1 of argv) sound name "Glass"
+end run"""
+
+
+def alerts_on():
+    return load(PREFS, {}).get("alerts", True)
+
+
+def alert(agents):
+    """Once per stop, after it has waited a few seconds, and not while you're looking at the page."""
+    t = time.time()
+    now = {(a["id"], (a.get("ask") or {}).get("key")): a for a in agents if a["status"] in ("needs", "failed")}
+    for k in [k for k in STUCK if k not in now]:
+        del STUCK[k]
+    for k, a in now.items():
+        first = STUCK.setdefault(k, {"at": t, "done": False})
+        if first["done"] or t - first["at"] < 8:
+            continue
+        first["done"] = True
+        if alerts_on() and t - LOOKED["at"] > 10:
+            what = "Stopped with an error" if a["status"] == "failed" else {
+                "permission prompt": "Needs your OK", "input needed": "Has a question for you"}.get(a["waitingFor"], "Needs you")
+            cmd = ["osascript", "-e", ALERT, a["name"], what] if sys.platform == "darwin" else ["notify-send", a["name"], what]
+            try:
+                subprocess.run(cmd, capture_output=True, timeout=10)
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+
+def set_alerts(d):
+    save(PREFS, dict(load(PREFS, {}), alerts=d.get("on") is True))
+
+
+# ---- phones: each one has to be paired with a code shown on this computer ---------------
+
+DEVICES = os.path.join(STORE, "devices.json")
+CODE = {"code": None, "until": 0, "tries": 0}
+PAIR_LOCK = threading.Lock()
+
+
+def digest(key):
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+def new_code(d):
+    with PAIR_LOCK:
+        CODE.update(code=f"{secrets.randbelow(10**8):08d}", until=time.time() + 300, tries=0)
+    where = None
+    found = shutil.which("tailscale") or "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+    try:
+        run = subprocess.run([found, "status", "--json"], capture_output=True, text=True, timeout=10)
+        where = json.loads(run.stdout)["Self"]["DNSName"].rstrip(".")
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        pass
+    if not where:
+        return "Install Tailscale on this computer and your phone first, then try again."
+    return f"Code: {CODE['code'][:4]} {CODE['code'][4:]}. On your phone, open https://{where} and type it in. It works once, for 5 minutes. If the address doesn't open, run: tailscale serve --bg {PORT}"
+
+
+def pair(code):
+    """A key for the phone to keep, or None. Five wrong tries cancel the code."""
+    with PAIR_LOCK:
+        if not CODE["code"] or time.time() > CODE["until"]:
+            return None
+        if not hmac.compare_digest("".join(c for c in str(code) if c in "0123456789").encode(), CODE["code"].encode()):
+            CODE["tries"] += 1
+            if CODE["tries"] >= 5:
+                CODE["code"] = None
+            return None
+        CODE["code"] = None
+        key = secrets.token_urlsafe(32)
+        save(DEVICES, load(DEVICES, []) + [{"key": digest(key), "at": time.time()}])
+        return key
+
+
+def forget(d):
+    with PAIR_LOCK:
+        CODE["code"] = None
+        save(DEVICES, [])
 
 
 STATE = {"agents": [], "error": None, "at": 0}
@@ -430,6 +619,7 @@ def poll():
     while True:
         try:
             STATE.update(agents=snapshot(), error=None, at=time.time())
+            alert(with_asks(STATE["agents"]))
         except Exception as e:  # keep serving, and say what broke
             STATE["error"] = str(e)[:200]
         time.sleep(3)
@@ -514,10 +704,6 @@ def setup(remove=False):
         cfg = {}
     line = cfg.get("statusLine")
     ours = is_ours((line or {}).get("command"), "statusline")
-    hooks = cfg.get("hooks") or {}
-    # Take out any earlier copy of our hook, leaving everyone else's alone.
-    asks = [dict(g, hooks=[h for h in g.get("hooks", []) if not is_ours(h.get("command"), "hook")]) for g in hooks.get("PermissionRequest", [])]
-    asks = [g for g in asks if g["hooks"]]
     if remove:
         if ours:
             del cfg["statusLine"]
@@ -526,20 +712,44 @@ def setup(remove=False):
             cfg["statusLine"] = {"type": "command", "command": our_line("statusline")}
         else:
             print("You already have a status line, so I've left it alone. Usage bars will stay empty.")
-        asks.append({"hooks": [{"type": "command", "command": our_line("hook"), "timeout": 43200}]})
+    wire(cfg, "hook", 43200, remove)
+    write_settings(SETTINGS, cfg)
+    codex_hooks = os.path.join(CODEX, "hooks.json")
+    if os.path.isdir(CODEX) and (os.path.exists(codex_hooks) or not remove):
+        cfg = load(codex_hooks)
+        if cfg is None and os.path.exists(codex_hooks):
+            print(f"{codex_hooks} isn't valid JSON, so I've left it alone.")
+        else:
+            cfg = cfg or {}
+            wire(cfg, "codex-hook", 5, remove)
+            write_settings(codex_hooks, cfg)
+            if not remove:
+                print("Codex: the next time you open it, it will ask you to review the new hook. Its wheel turns red for approvals once you trust it.")
+    print("Removed." if remove else "Done. Usage appears after Claude's next reply, and stuck sessions can be answered from the page.")
+
+
+def wire(cfg, what, timeout, remove):
+    """Add our PermissionRequest hook, or take it out, leaving everyone else's alone."""
+    hooks = cfg.get("hooks") or {}
+    asks = [dict(g, hooks=[h for h in g.get("hooks", []) if not is_ours(h.get("command"), what)]) for g in hooks.get("PermissionRequest", [])]
+    asks = [g for g in asks if g["hooks"]]
+    if not remove:
+        asks.append({"hooks": [{"type": "command", "command": our_line(what), "timeout": timeout}]})
     hooks.pop("PermissionRequest", None)
     if asks:
         hooks["PermissionRequest"] = asks
     cfg.pop("hooks", None)
     if hooks:
         cfg["hooks"] = hooks
-    target = os.path.realpath(SETTINGS)
+
+
+def write_settings(path, cfg):
+    target = os.path.realpath(path)
     mode = 0o600
     if os.path.exists(target):
         mode = os.stat(target).st_mode & 0o777
         shutil.copy2(target, target + ".before-wheels")
     save(target, cfg, mode)
-    print("Removed." if remove else "Done. Usage appears after Claude's next reply, and stuck sessions can be answered from the page.")
 
 
 # ---- web page ----------------------------------------------------------------
@@ -548,22 +758,41 @@ class Handler(BaseHTTPRequestHandler):
     def host(self):
         return (self.headers.get("Host") or "").rsplit(":", 1)[0].lower()
 
+    def local(self):
+        # A proxy such as Tailscale also connects from this computer, and its visitors choose the Host. It marks what it forwards.
+        passed_on = any(k.lower().startswith(("x-forwarded-", "tailscale-")) or k.lower() == "forwarded" for k in self.headers.keys())
+        return self.host() in ("localhost", "127.0.0.1") and not passed_on
+
+    def paired(self):
+        cookies = dict(c.strip().split("=", 1) for c in (self.headers.get("Cookie") or "").split(";") if "=" in c)
+        key = digest(cookies.get("wheels", ""))
+        return any(hmac.compare_digest(d["key"], key) for d in load(DEVICES, []))
+
     def allowed(self):
         # Only answer to this computer's own names, so other websites can't read it through your browser.
-        if self.host() in ("localhost", "127.0.0.1") or self.host().endswith(".ts.net"):
+        if self.local():
             return True
+        if self.host().endswith(".ts.net"):
+            if self.paired():
+                return True
+            if self.command == "GET" and self.path == "/":
+                self.reply(200, "text/html; charset=utf-8", PAIR.encode())
+                return False
         self.reply(403, "text/plain", b"Not allowed")
+        return False
 
     def do_GET(self):
         if not self.allowed():
             return
         if self.path == "/":
             return self.reply(200, "text/html; charset=utf-8", PAGE.replace("__PAGE_KEY__", PAGE_KEY).encode())
-        if self.path == "/state":
-            here = self.host() in ("localhost", "127.0.0.1")  # opening a Terminal tab only helps on this computer
+        if self.path.split("?")[0] == "/state":
+            if self.path.endswith("?looking"):
+                LOOKED["at"] = time.time()
+            here = self.local()  # opening a Terminal tab only helps on this computer
             agents = [dict({k: v for k, v in a.items() if k not in ("tty", "cwd")}, place=place_id(a["cwd"]) if a.get("cwd") else None,
                            canOpen=bool(here and a.get("tty"))) for a in with_asks(STATE["agents"])]
-            body = dict(STATE, agents=agents, now=time.time(), demo=DEMO, canStart=here,
+            body = dict(STATE, agents=agents, now=time.time(), demo=DEMO, canStart=here, alerts=alerts_on(), phones=len(load(DEVICES, [])),
                         jobs=[{"id": j["id"], "text": j["text"], "place": place_id(j["path"]), "folder": place_name(j["path"])} for j in jobs()],
                         places=[{"id": place_id(p), "name": place_name(p)} for p in places()] if here else [], usage=load(os.path.join(STORE, "usage.json")))
             if DEMO:
@@ -573,7 +802,8 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, "text/plain", b"Not found")
 
     def do_POST(self):
-        if not self.allowed():
+        pairing = self.path == "/pair" and self.host().endswith(".ts.net")
+        if not pairing and not self.allowed():
             return
         key = (self.headers.get("X-Wheels") or "").encode()
         origin = self.headers.get("Origin")
@@ -584,10 +814,18 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(size))
             if self.path == "/ask" and not origin and hmac.compare_digest(key, load(TOKEN, "").encode() or b"-"):
                 return self.reply(200, "application/json", json.dumps(offer(body)).encode())
+            if self.path == "/flag" and not origin and hmac.compare_digest(key, load(TOKEN, "").encode() or b"-"):
+                FLAGS[str(body["session"])] = time.time()
+                return self.reply(200, "application/json", b"{}")
             same = (origin or "").split("://")[-1].lower() == (self.headers.get("Host") or "").lower()
-            local = {"/open": lambda d: open_chat(d.get("id")), "/job": add_job, "/start": start_job, "/drop": drop_job}
+            if pairing and same:
+                got = pair(body.get("code"))
+                if got:
+                    return self.reply(200, "application/json", b"{}", f"wheels={got}; Path=/; Max-Age=7776000; HttpOnly; Secure; SameSite=Strict")
+                return self.reply(403, "text/plain", b"Wrong code")
+            local = {"/alerts": set_alerts, "/code": new_code, "/forget": forget, "/open": lambda d: open_chat(d.get("id")), "/job": add_job, "/start": start_job, "/drop": drop_job}
             if (self.path == "/answer" or self.path in local) and same and hmac.compare_digest(key, PAGE_KEY.encode()):
-                if self.path in local and self.host() not in ("localhost", "127.0.0.1"):
+                if self.path in local and not self.local():
                     problem = "That only works on the computer itself."
                 else:
                     problem = answer(body) if self.path == "/answer" else local[self.path](body)
@@ -596,18 +834,26 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(400, "text/plain", b"Bad request")
         self.reply(403, "text/plain", b"Not allowed")
 
-    def reply(self, code, kind, body):
+    def reply(self, code, kind, body, cookie=None):
         self.send_response(code)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Frame-Options", "DENY")
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
         self.end_headers()
         self.wfile.write(body)
 
     def log_message(self, *a):
         pass
 
+
+PAIR = r"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Connect to Agent wheels</title><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>body{margin:0;min-height:100dvh;display:grid;place-content:center;gap:12px;padding:24px;background:#0b3431;color:#e4f7f2;font:18px/1.4 "Avenir Next Condensed","Arial Narrow",sans-serif}h1{margin:0;font-size:32px;line-height:1.1}p{margin:0;max-width:22em}form{display:flex;gap:8px}
+input{width:9em;height:52px;padding:0 14px;border:2px solid #4f9c90;border-radius:8px;background:none;color:inherit;font:24px ui-monospace,Menlo,monospace}button{height:52px;padding:0 20px;border:0;border-radius:8px;background:#d3201a;color:#fff;font:600 18px "Avenir Next Condensed","Arial Narrow",sans-serif}</style></head><body>
+<h1>Connect this phone</h1><p>On your computer, open Agent wheels and choose Connect a phone. Type the code here.</p><form id="f"><input id="c" inputmode="numeric" autocomplete="one-time-code" aria-label="Code" maxlength="9"><button>Connect</button></form><p id="m" role="status"></p>
+<script>f.onsubmit=async e=>{e.preventDefault();try{const r=await fetch('/pair',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code:c.value})});if(r.ok)return location.reload();m.textContent="That code didn't work. After five wrong tries you need a new one."}catch(x){m.textContent="Can't reach your computer."}}</script></body></html>"""
 
 PAGE = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>Agent wheels</title>
@@ -621,7 +867,7 @@ PAGE = r"""<!DOCTYPE html>
 body{margin:0;min-height:100dvh;display:flex;flex-direction:column;overflow-x:clip;background:var(--bg);color:var(--ink);font:16px/1.4 "IBM Plex Sans Condensed","Arial Narrow",sans-serif;padding:env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left)}
 header{display:flex;flex-wrap:wrap;gap:8px 32px;align-items:end;justify-content:space-between;padding:20px max(16px,3vw) 0;position:relative;z-index:1}
 h1{margin:0;font-size:clamp(32px,4.4vw,50px);line-height:1.05;letter-spacing:-.01em}header p{margin:4px 0 0}
-#use{width:300px;max-width:100%;font-size:15px}#use i,.cx i{display:block;height:8px;margin:5px 0 8px;border-radius:4px;background:var(--zone);overflow:hidden}
+#side{width:300px;max-width:100%}#set{display:flex;flex-wrap:wrap;gap:0 16px}#set button{padding:0;font-size:15px;background:none;color:var(--ink);text-decoration:underline;text-underline-offset:3px}#hs{margin:0;font-size:15px;user-select:text;overflow-wrap:anywhere}#use{font-size:15px}#use i,.cx i{display:block;height:8px;margin:5px 0 8px;border-radius:4px;background:var(--zone);overflow:hidden}
 #use b,.cx b{display:block;height:100%;background:var(--ink)}#use small{font-size:14px}
 main{flex:1 0 auto;min-height:440px;position:relative;overflow:clip}
 #svg{position:absolute;inset:0;width:100%;height:100%;user-select:none;-webkit-user-select:none}
@@ -658,8 +904,8 @@ footer li button{padding:0 10px;font-size:15px;background:none;color:var(--ink);
 @media(max-width:640px){footer{grid-template-columns:minmax(0,1fr)}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 </style></head><body>
-<header><div><h1 id="sum">Agent wheels</h1><p id="sub" role="status">Connecting&hellip;</p></div><div id="use"></div></header>
-<main id="stage"><svg id="svg" aria-label="Your Claude sessions, drawn as wheels driven by your pedals"></svg><p id="none" hidden>No Claude sessions are open on this computer. Start one and its wheel appears here.</p>
+<header><div><h1 id="sum">Agent wheels</h1><p id="sub" role="status">Connecting&hellip;</p></div><div id="side"><div id="use"></div><div id="set" hidden><button id="al"></button><button id="ph">Connect a phone</button><button id="fg" hidden>Disconnect phones</button></div><p id="hs" role="status" hidden></p></div></header>
+<main id="stage"><svg id="svg" aria-label="Your sessions, drawn as wheels driven by your pedals"></svg><p id="none" hidden>No Claude Code or Codex sessions are open on this computer. Start one and its wheel appears here.</p>
 <div id="card" tabindex="-1" role="dialog" aria-label="Wheel details"><button id="shut" aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6L18 18M18 6L6 18"/></svg></button><h2 id="cn"></h2><p class="s" id="cs"></p><p id="cd"></p><div class="cx" id="cx"><span id="ct"></span><i><b id="cb"></b></i></div><div id="act"></div><p id="say" role="status" hidden></p></div></main>
 <footer><div class="go"><button id="hold" disabled>Pedal</button><p id="nx"></p><small><svg class="key" viewBox="0 0 24 24" aria-hidden="true"><circle class="tire" cx="12" cy="12" r="9" stroke-width="6"/><circle class="tok" cx="12" cy="12" r="9" stroke-width="3.6" pathLength="100" stroke-dasharray="60 200" transform="rotate(-90 12 12)"/></svg>Yellow line: how full that agent's memory is.</small></div>
 <section><h2>Up next <span id="qn"></span></h2><form id="add" hidden><input id="new" aria-label="Add a job" placeholder="Add a job" autocomplete="off" maxlength="4000"><select id="who" aria-label="Which folder is it for"></select><button>Add</button></form><ul id="q"></ul><p id="qs" role="status" hidden></p></section>
@@ -668,13 +914,13 @@ footer li button{padding:0 10px;font-size:15px;background:none;color:var(--ink);
 {
 const $=i=>document.getElementById(i),svg=$('svg'),stage=$('stage'),card=$('card'),still=matchMedia('(prefers-reduced-motion:reduce)').matches;
 // leads = sessions, each with its helpers in .hs. all = every wheel. Wheels keep their object between updates, so they keep turning.
-const you={x:0,y:0,a:.6,v:0};let leads=[],all=[],nodes=new Map(),shape=null,tall=false,ready=false,online=false,now=0,turn=0,open=null,pinned=false,timer,listed='',drawn='',pick=null,sent='',queue=[],spots=[],canStart=false,starting=false,queued='',spotted='';const KEY='__PAGE_KEY__';
+const you={x:0,y:0,a:.6,v:0};let leads=[],all=[],nodes=new Map(),shape=null,tall=false,ready=false,online=false,now=0,turn=0,open=null,pinned=false,timer,listed='',drawn='',pick=null,sent='',queue=[],spots=[],canStart=false,alerts=true,starting=false,queued='',spotted='';const KEY='__PAGE_KEY__';
 const WAIT={'permission prompt':'Needs your OK','input needed':'Question for you'};
 const span=s=>{const m=Math.max(1,Math.round(s/60));return m<60?m+'m':m<1440?`${Math.floor(m/60)}h ${m%60}m`:`${Math.floor(m/1440)}d ${Math.floor(m%1440/60)}h`};
 const behind=a=>{const n=a.background?.count;return n>1?`${n} commands are`:'A command is'};
 const look=a=>a.helper?{k:'go',s:'Helping',d:`Working for ${a.p.name}.`}:{
  working:{k:'go',s:'Working',d:'Busy right now. It will stop when it finishes or needs you.'},
- needs:{k:'need',s:WAIT[a.waitingFor]||'Needs you',d:a.ask?(a.ask.kind==='question'?'Stopped until you answer. Pick a reply and the wheel turns.':'Stopped until you say yes or no.'):'Stopped until you answer. Reply in that session, or from the Claude app if Remote Control is on.'},
+ needs:{k:'need',s:WAIT[a.waitingFor]||'Needs you',d:a.app==='codex'?'Codex stopped to ask your permission. Open the chat to answer it.':a.ask?(a.ask.kind==='question'?'Stopped until you answer. Pick a reply and the wheel turns.':'Stopped until you say yes or no.'):'Stopped until you answer. Reply in that session, or from the Claude app if Remote Control is on.'},
  failed:{k:'need',s:'Failed',d:'It hit an error and stopped. Open that session to see what happened.'},
  done:{k:'idle',s:'Finished',d:'The job is done and ready to check.'},
  stopped:{k:'idle',s:'Stopped',d:'This session was stopped.'},
@@ -723,8 +969,8 @@ function build(){const w=stage.clientWidth;if(!w)return;tall=w<700;arrange();
 function paint(){if(!ready)return;
  for(const a of all){const s=look(a),e=a.el,bn=a.status==='background'?`${a.background?.count||1} in background`:'';
   e.setAttribute('class','w '+s.k+(a.helper?' hp':'')+(bn?' back':'')+(open===a?' on':''));
-  put(e.querySelector('.nm'),cut(a.name,a.helper?(tall?10:13):21));put(e.querySelector('.st'),a.helper?'':s.s);put(e.querySelector('.bn'),bn);
-  e.setAttribute('aria-label',`${a.name}, ${s.s}${bn?', '+bn:''}`);e.querySelector('.tok').setAttribute('stroke-dasharray',pct(a)+' 200')}
+  put(e.querySelector('.nm'),cut(a.name,a.helper?(tall?10:13):21));put(e.querySelector('.st'),a.helper?'':(a.app==='codex'?'Codex: ':'')+s.s);put(e.querySelector('.bn'),bn);
+  e.setAttribute('aria-label',`${a.name}, ${a.app==='codex'?'Codex, ':''}${s.s}${bn?', '+bn:''}`);e.querySelector('.tok').setAttribute('stroke-dasharray',pct(a)+' 200')}
  const n=leads.length;put($('sum'),n?`${n} session${n>1?'s':''} on the go`:'Nothing running');$('none').hidden=n>0||!online;
  const N=nextUp();put($('hold'),N.l);put($('nx'),N.d);$('hold').disabled=!N.f;lists();jobs()}
 
@@ -747,6 +993,9 @@ function jobs(){const key=JSON.stringify([queue,queue.map(taken),canStart,starti
    if(canStart){const b=mk('button','Start','',()=>start(j)),x=mk('button','Remove','',async()=>{const bad=await post('drop',{id:j.id});if(!bad)queue=queue.filter(q=>q!==j);note(bad);paint()});b.disabled=starting;b.setAttribute('aria-label','Start '+j.text);x.setAttribute('aria-label','Remove '+j.text);li.append(b,x)}return li}):[mk('li','Add a job and the pedal starts it when nothing is stuck.','no')]))}
  const k=JSON.stringify(spots);if(k!==spotted&&document.activeElement!==$('who')){spotted=k;const was=$('who').value;$('who').replaceChildren(...spots.map(p=>{const o=mk('option',p.name);o.value=p.id;return o}));if(spots.some(p=>p.id===was))$('who').value=was}}
 $('add').onsubmit=async e=>{e.preventDefault();const text=$('new').value.trim();if(!text)return;const bad=await post('job',{text,place:$('who').value});note(bad);if(!bad){$('new').value='';await refresh()}};
+const say=t=>{$('hs').hidden=!t;put($('hs'),t||'')};
+$('al').onclick=async()=>{const on=!alerts,bad=await post('alerts',{on});say(bad||(on?'You get a Mac alert when a wheel turns red and this page is not in front.':'Alerts are off.'));refresh()};
+$('ph').onclick=async()=>say(await post('code',{}));$('fg').onclick=async()=>{say(await post('forget',{})||'Done. Every phone needs a new code to connect.');refresh()};
 function push(){const N=nextUp();if(!N.f)return;turn++;you.v=5;N.f();paint()}
 const ago=a=>a.since?`${look(a).s}, ${span(now-a.since/1000)} ago`:look(a).s;
 function lists(){const l=finished(),key=l.map(a=>a.id+a.name+ago(a)).join()+online;if(key===listed)return;listed=key;$('on').textContent=l.length||'';
@@ -763,7 +1012,7 @@ function usage(u){const e=$('use');e.replaceChildren();
  line('small',now-u.at<90?'Updated just now':`Updated ${span(now-u.at)} ago`)}
 
 function fill(){const a=open,s=look(a),more=a.hs?.length<a.helpers?.length?` ${a.helpers.length-a.hs.length} more helpers are not drawn.`:'';
- put($('cn'),a.name);put($('cs'),s.s);$('cs').className='s '+s.k;put($('cd'),s.d+more+(a.folder?` Folder: ${a.folder}.`:''));
+ put($('cn'),a.name);put($('cs'),s.s);$('cs').className='s '+s.k;put($('cd'),s.d+more+(a.folder?` Folder: ${a.folder}.`:'')+(a.app==='codex'?' Running in Codex.':''));
  $('cx').hidden=a.tokens==null;if(a.tokens!=null)put($('ct'),`${fmt(a.tokens)} of ${a.contextKnown?'':'about '}${fmt(a.context)} tokens in memory${pct(a)>85?', nearly full':''}`);$('cb').style.width=pct(a)+'%';actions(a)}
 const mk=(tag,text,cls,fn)=>{const e=document.createElement(tag);if(text)e.textContent=text;if(cls)e.className=cls;if(fn)e.onclick=fn;return e};
 const tell=t=>{$('say').hidden=!t;put($('say'),t||'')};
@@ -811,7 +1060,7 @@ function sync(list){const next=new Map(),keep=d=>{const a=Object.assign(nodes.ge
  leads=list.map(keep);for(const a of leads)a.hs=a.helpers.slice(0,5).map(h=>Object.assign(keep(h),{helper:1,p:a,context:200000}));
  nodes=next;all=[...next.values()];if(open&&!next.has(open.id))hide()}
 async function refresh(){
- try{const r=await fetch('state',{signal:AbortSignal.timeout(8000)});if(!r.ok)throw 0;const d=await r.json();online=!d.error&&d.at>0;now=d.now;queue=d.jobs;spots=d.places;canStart=d.canStart;sync(d.agents);
+ try{const r=await fetch(document.hasFocus()&&!document.hidden?'state?looking':'state',{signal:AbortSignal.timeout(8000)});if(!r.ok)throw 0;const d=await r.json();online=!d.error&&d.at>0;now=d.now;queue=d.jobs;spots=d.places;canStart=d.canStart;$('set').hidden=!canStart;alerts=d.alerts;put($('al'),alerts?'Turn alerts off':'Turn alerts on');$('fg').hidden=!d.phones;sync(d.agents);
   const s=all.map(a=>a.id+(a.p?.id||'')).join();if(s!==shape){shape=s;build()}else paint();
   if(open){fill();place()}usage(d.usage);if(d.demo)put($('use').lastChild,'Demo with made-up sessions');const n=stuck().length;
   put($('sub'),d.error?`Can't read your sessions: ${d.error}`:!online?'Looking for your sessions\u2026':n?`${n} ${n>1?'wheels need':'wheel needs'} you.`:leads.length?'Nothing is stuck.':'')
@@ -837,6 +1086,11 @@ def main():
             return hook()
         except Exception:
             return  # never get in the way of Claude Code's own prompt
+    if cmd == "codex-hook":
+        try:
+            return codex_hook()
+        except Exception:
+            return
     if cmd == "job" and len(sys.argv) > 2:
         return run_job(sys.argv[2])
     if cmd in ("setup", "unsetup"):

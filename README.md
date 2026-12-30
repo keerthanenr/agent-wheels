@@ -1,10 +1,10 @@
 # Agent wheels
 
-**Every Claude Code session on your Mac, drawn as a spinning wheel. When one stops, you pedal.**
+**Every Claude Code and Codex session on your Mac, drawn as a spinning wheel. When one stops, you pedal.**
 
 ![Four sessions drawn as wheels around a red pedal. Two are red because they need an answer.](docs/wheels.jpg)
 
-A wheel spins while Claude works. It turns red when Claude is stuck on you. Press the pedal and it takes you to the next session that needs something, so you can answer and move on.
+A wheel spins while its agent works. It turns red when the agent is stuck on you. Press the pedal and it takes you to the next session that needs something, so you can answer and move on.
 
 ## Try it
 
@@ -18,7 +18,7 @@ python3 wheels.py demo
 Open http://localhost:8799. For your real sessions:
 
 ```sh
-python3 wheels.py setup   # plan usage, and answering from the page
+python3 wheels.py setup   # plan usage, answering from the page, and Codex approvals
 python3 wheels.py
 ```
 
@@ -45,15 +45,28 @@ Add jobs to a list and pick a folder for each. When nothing is stuck, the pedal 
 
 A job waits while another session is busy in its folder, so two agents don't edit the same files. Start skips the wait. Jobs are saved in `~/.wheels/jobs.json`. Starting them needs a Mac.
 
+## Alerts
+
+You get a Mac notification when a wheel has been red for about eight seconds, unless you're looking at the page. You can turn alerts off on the page.
+
+## Codex
+
+Codex sessions get wheels too, named after their folder. After `setup`, Codex asks you to review the new hook. Once you trust it, the wheel turns red when Codex needs your approval. You answer in Codex, because it holds back its own prompt until a hook finishes. The wheel can stay red for a while after you approve a slow command, until its output arrives.
+
+## On your phone
+
+Install [Tailscale](https://tailscale.com) on both, run `tailscale serve --bg 8799`, then choose **Connect a phone** on the page. It gives you a code that works once, for five minutes. A connected phone can answer sessions, but can't start jobs or open Terminal. **Disconnect phones** signs them all out.
+
 ## How it works
 
 - `claude agents --json` lists the sessions. Token counts come from the transcripts.
 - A [`PermissionRequest` hook](https://code.claude.com/docs/en/hooks#permissionrequest) passes each question to the page and your answer back. If the page isn't running, Claude Code carries on as normal.
+- A running Codex keeps its session log open, which is how its sessions are found.
 - A status line command collects plan usage. If you already have a status line, `setup` leaves it alone.
 
 ## Privacy and safety
 
-- The server only listens on your own computer. The page loads one font from Google Fonts and sends nothing else out.
+- The server only listens on your own computer. Phones only get in through Tailscale, after pairing. The page loads one font from Google Fonts and sends nothing else out.
 - The page shows session titles, folder names, subagent names, status and token counts. It also shows the jobs you add to Up next. The only chat content it shows is the question or permission request that a session is stuck on. That stays in memory and isn't saved.
 - Other websites can't read the page or send answers. **Other programs running as you on the same computer can**, including an agent, so treat it like an unlocked terminal.
 - A request too long to show in full can't be allowed from the page.
@@ -62,7 +75,8 @@ A job waits while another session is busy in its folder, so two agents don't edi
 
 - Tested on macOS with Claude Code 2.1.358. An earlier, view-only version ran on Linux.
 - Open chat only works with Apple's Terminal app.
-- It only sees Claude Code sessions on this computer, not claude.ai chats or cloud sessions.
+- Codex approvals and phone access are new and lightly tested.
+- It only sees Claude Code and Codex sessions on this computer, not claude.ai chats or cloud sessions.
 - Session status and transcripts aren't a stable format, so a Claude Code update could break parts of it.
 
 ## Licence
