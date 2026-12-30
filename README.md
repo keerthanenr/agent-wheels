@@ -39,6 +39,12 @@ Claude's own choices become the buttons, and you can type your own answer to a q
 
 On a Mac, **Open chat** brings that session's Terminal tab to the front.
 
+## Up next
+
+Add jobs to a list and pick a folder for each. When nothing is stuck, the pedal starts the next one as a normal Claude Code session in a new Terminal window. It uses your plan like any other session.
+
+A job waits while another session is busy in its folder, so two agents don't edit the same files. Start skips the wait. Jobs are saved in `~/.wheels/jobs.json`. Starting them needs a Mac.
+
 ## How it works
 
 - `claude agents --json` lists the sessions. Token counts come from the transcripts.
@@ -48,7 +54,7 @@ On a Mac, **Open chat** brings that session's Terminal tab to the front.
 ## Privacy and safety
 
 - The server only listens on your own computer. The page loads one font from Google Fonts and sends nothing else out.
-- The page shows session titles, folder names, subagent names, status and token counts. The only chat content it shows is the question or permission request that a session is stuck on. That stays in memory and isn't saved.
+- The page shows session titles, folder names, subagent names, status and token counts. It also shows the jobs you add to Up next. The only chat content it shows is the question or permission request that a session is stuck on. That stays in memory and isn't saved.
 - Other websites can't read the page or send answers. **Other programs running as you on the same computer can**, including an agent, so treat it like an unlocked terminal.
 - A request too long to show in full can't be allowed from the page.
 

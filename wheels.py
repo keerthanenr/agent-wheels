@@ -7,11 +7,12 @@
                                (adds a status line and a PermissionRequest hook to Claude Code)
   python3 wheels.py unsetup    take both out again
 
-It listens on this computer only. The page gets names, folders, status and token counts.
+It listens on this computer only. The page gets names, folders, status and token counts,
+and the jobs you add to Up next, which are kept in ~/.wheels/jobs.json.
 The one piece of chat it shows is what a stuck session is asking you: the question and its
 choices, or what it wants permission to do. That stays in memory and is never saved.
 """
-import errno, glob, hmac, http.client, json, os, secrets, shlex, shutil, subprocess, sys, tempfile, threading, time, uuid
+import errno, glob, hashlib, hmac, http.client, json, os, secrets, shlex, shutil, subprocess, sys, tempfile, threading, time, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("WHEELS_PORT", "8799"))
@@ -144,7 +145,7 @@ def snapshot():
         used = tokens(logs[0]) if logs else None
         size = seen.get("size")
         out.append({
-            "id": sid, "tty": tty(s.get("pid")) if sys.platform == "darwin" else None, "name": seen.get("name") or (title(logs[0]) if logs else None) or s.get("name") or os.path.basename(s.get("cwd") or "") or "Claude",
+            "id": sid, "cwd": s.get("cwd"), "tty": tty(s.get("pid")) if sys.platform == "darwin" else None, "name": seen.get("name") or (title(logs[0]) if logs else None) or s.get("name") or os.path.basename(s.get("cwd") or "") or "Claude",
             "folder": os.path.basename(s.get("cwd") or ""), "status": STATUS.get(raw, "idle"),
             "background": background(s.get("pid")) if raw == "shell" else None,
             "waitingFor": s.get("waitingFor") if s.get("waitingFor") in ("permission prompt", "input needed") else None,
@@ -307,6 +308,124 @@ def open_chat(sid):
     return None if run.stdout.strip() == "ok" else "Couldn't find its tab. It may be in another terminal app."
 
 
+# ---- up next: your own list of jobs, each started in a new Terminal window ----------
+
+JOBS = os.path.join(STORE, "jobs.json")
+JOBS_LOCK = threading.Lock()
+RECENT = {"at": 0, "paths": []}
+START = """on run argv
+tell application "Terminal" to do script (item 1 of argv)
+end run"""
+
+
+def place_id(path):
+    return hashlib.sha256(path.encode()).hexdigest()[:12]
+
+
+def place_name(path):
+    return "Home folder" if path == os.path.expanduser("~") else os.path.basename(path) or path
+
+
+def opened_in(log):
+    """The folder a session was opened in. It may have moved into others since."""
+    try:
+        with open(log, encoding="utf-8", errors="replace") as f:
+            for _, line in zip(range(50), f):
+                try:
+                    cwd = json.loads(line).get("cwd")
+                except (ValueError, AttributeError):
+                    continue
+                if cwd:
+                    return cwd
+    except OSError:
+        pass
+    return None
+
+
+def places():
+    """Folders you've used Claude Code in, open sessions first, then the most recent."""
+    if DEMO:
+        return ["/demo/shop", "/demo/social", "/demo/fitness", "/demo/travel"]
+    if time.time() - RECENT["at"] > 60:
+        found = []
+        for d in sorted(glob.glob(os.path.join(glob.escape(CONFIG), "projects", "*")), key=os.path.getmtime, reverse=True)[:30]:
+            logs = sorted(glob.glob(os.path.join(glob.escape(d), "*.jsonl")), key=os.path.getmtime)
+            cwd = opened_in(logs[-1]) if logs else None
+            if cwd and not cwd.startswith(("/tmp/", "/private/", "/var/")):
+                found.append(cwd)
+        RECENT.update(at=time.time(), paths=found)
+    live = [a["cwd"] for a in STATE["agents"] if a.get("cwd")]
+    return [p for p in dict.fromkeys(live + RECENT["paths"]) if os.path.isdir(p)][:15]
+
+
+def jobs():
+    return DEMO_JOBS if DEMO else load(JOBS, [])
+
+
+def keep(rows):
+    if DEMO:
+        DEMO_JOBS[:] = rows
+    else:
+        save(JOBS, rows)
+
+
+def add_job(d):
+    # Control characters become spaces, so a job is always one plain line.
+    text = " ".join("".join(c if c.isprintable() else " " for c in d["text"]).split())
+    path = next((p for p in places() if place_id(p) == d.get("place")), None)
+    if not text or len(text) > LONGEST:
+        return "Write the job in one line." if not text else "That job is too long."
+    if not path:
+        return "Pick a folder for it."
+    with JOBS_LOCK:
+        keep(jobs() + [{"id": uuid.uuid4().hex, "text": text, "path": path}])
+
+
+def drop_job(d):
+    with JOBS_LOCK:
+        keep([j for j in jobs() if j["id"] != d.get("id")])
+
+
+def start_job(d):
+    with JOBS_LOCK:
+        rows = jobs()
+        job = next((j for j in rows if j["id"] == d.get("id")), None)
+        if not job:
+            return "That job has already started."
+        if DEMO:
+            DEMO_STARTED.append(dict(job, at=time.time()))
+        elif sys.platform != "darwin":
+            return "Starting jobs only works on a Mac for now."
+        elif not os.path.isdir(job["path"]):
+            return "That folder isn't there any more."
+        else:
+            # The new window runs `wheels.py job <id>`, so the job's text never passes through a shell.
+            ready = os.path.join(STORE, "started", job["id"] + ".json")
+            save(ready, job)
+            env = "".join(f"{k}={shlex.quote(os.environ[k])} " for k in ("WHEELS_HOME", "WHEELS_CLAUDE", "CLAUDE_CONFIG_DIR") if os.environ.get(k))
+            try:
+                run = subprocess.run(["osascript", "-e", START, env + our_line("job " + job["id"])], capture_output=True, text=True, timeout=60)
+                problem = "macOS didn't allow it. Check System Settings, Privacy & Security, Automation." if run.returncode else None
+            except (OSError, subprocess.SubprocessError):
+                problem = "Couldn't reach Terminal."
+            if problem:
+                os.unlink(ready)
+                return problem
+        keep([j for j in rows if j["id"] != job["id"]])
+
+
+def run_job(jid):
+    """Runs in the new Terminal window: becomes an ordinary Claude Code session with the job as its first message."""
+    path = os.path.join(STORE, "started", os.path.basename(jid) + ".json")
+    job = load(path)
+    if not job:
+        sys.exit("That job has already started.")
+    os.unlink(path)
+    os.chdir(job["path"])
+    text = job["text"]
+    os.execv(claude_bin(), ["claude", " " + text if text.startswith("-") else text])  # a leading dash would be read as an option
+
+
 def poll():
     while True:
         try:
@@ -328,6 +447,11 @@ DEMO_ASKS = {
 }
 
 
+DEMO_JOBS = [{"id": "d1", "text": "Reply to comments", "path": "/demo/social"}, {"id": "d2", "text": "Plan a week of meals", "path": "/demo/fitness"},
+             {"id": "d3", "text": "Find three cheap places for lunch", "path": "/demo/travel"}]
+DEMO_STARTED = []
+
+
 def demo():
     """Two sessions get stuck, wait for you, work for a while, finish, then get stuck again."""
     start = time.time()
@@ -337,7 +461,7 @@ def demo():
 
         def agent(sid, name, folder, status, tokens, helpers=(), **more):
             busy = (t - start) * 40 if status == "working" else 0
-            return {"id": sid, "tty": None, "name": name, "folder": folder, "status": status, "background": None, "waitingFor": None,
+            return {"id": sid, "cwd": "/demo/" + folder, "tty": None, "name": name, "folder": folder, "status": status, "background": None, "waitingFor": None,
                     "since": (t - 480) * 1000, "startedAt": 1, "tokens": int(tokens + busy), "context": 200_000, "contextKnown": True,
                     "helpers": [{"id": f"{sid}-{i}", "name": n, "tokens": 20_000 + 17_000 * i} for i, n in enumerate(helpers)], **more}
 
@@ -351,7 +475,8 @@ def demo():
             agent("shop", "Checkout rebuild", "shop", state("shop"), 122_000, ("Cart page", "Database", "Tests")),
             agent("posts", "Next week's posts", "social", "working", 61_000, ("Trends", "Captions")),
             agent("gym", "Gym routine", "fitness", state("gym"), 18_000),
-            agent("trip", "Weekend in Lisbon", "travel", "background", 44_000, background={"count": 1, "seconds": 5400})])
+            agent("trip", "Weekend in Lisbon", "travel", "background", 44_000, background={"count": 1, "seconds": 5400})] + [
+            agent(j["id"], j["text"], j["path"][6:], "working" if t - j["at"] < 40 else "idle", 9_000) for j in DEMO_STARTED if t - j["at"] < 90])
         time.sleep(1)
 
 
@@ -436,8 +561,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, "text/html; charset=utf-8", PAGE.replace("__PAGE_KEY__", PAGE_KEY).encode())
         if self.path == "/state":
             here = self.host() in ("localhost", "127.0.0.1")  # opening a Terminal tab only helps on this computer
-            agents = [dict({k: v for k, v in a.items() if k != "tty"}, canOpen=bool(here and a.get("tty"))) for a in with_asks(STATE["agents"])]
-            body = dict(STATE, agents=agents, now=time.time(), demo=DEMO, usage=load(os.path.join(STORE, "usage.json")))
+            agents = [dict({k: v for k, v in a.items() if k not in ("tty", "cwd")}, place=place_id(a["cwd"]) if a.get("cwd") else None,
+                           canOpen=bool(here and a.get("tty"))) for a in with_asks(STATE["agents"])]
+            body = dict(STATE, agents=agents, now=time.time(), demo=DEMO, canStart=here,
+                        jobs=[{"id": j["id"], "text": j["text"], "place": place_id(j["path"]), "folder": place_name(j["path"])} for j in jobs()],
+                        places=[{"id": place_id(p), "name": place_name(p)} for p in places()] if here else [], usage=load(os.path.join(STORE, "usage.json")))
             if DEMO:
                 body["usage"] = {"at": time.time(), "five_hour": {"used_percentage": 38, "resets_at": time.time() + 7800},
                                  "seven_day": {"used_percentage": 41, "resets_at": time.time() + 260_000}}
@@ -457,11 +585,12 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/ask" and not origin and hmac.compare_digest(key, load(TOKEN, "").encode() or b"-"):
                 return self.reply(200, "application/json", json.dumps(offer(body)).encode())
             same = (origin or "").split("://")[-1].lower() == (self.headers.get("Host") or "").lower()
-            if self.path in ("/answer", "/open") and same and hmac.compare_digest(key, PAGE_KEY.encode()):
-                if self.path == "/open" and self.host() not in ("localhost", "127.0.0.1"):
+            local = {"/open": lambda d: open_chat(d.get("id")), "/job": add_job, "/start": start_job, "/drop": drop_job}
+            if (self.path == "/answer" or self.path in local) and same and hmac.compare_digest(key, PAGE_KEY.encode()):
+                if self.path in local and self.host() not in ("localhost", "127.0.0.1"):
                     problem = "That only works on the computer itself."
                 else:
-                    problem = answer(body) if self.path == "/answer" else open_chat(body.get("id"))
+                    problem = answer(body) if self.path == "/answer" else local[self.path](body)
                 return self.reply(200, "application/json", json.dumps({"problem": problem}).encode())
         except (ValueError, KeyError, TypeError, AttributeError):
             return self.reply(400, "text/plain", b"Bad request")
@@ -518,12 +647,14 @@ button:hover{transform:translateY(-1px)}button:active{transform:scale(.97)}butto
 #card .q{background:none;color:var(--ink);padding:0;margin-top:4px;text-decoration:underline;text-underline-offset:3px}#card #say{margin:10px 0 0;font-weight:600}
 #card .cx{margin:0;font-size:15px}.cx i{background:var(--tire);margin-bottom:0}.cx b{background:var(--tok)}
 #shut{position:absolute;top:6px;right:6px;width:44px;padding:0;background:none}#shut svg{display:block;width:24px;margin:auto;fill:none;stroke:var(--ink);stroke-width:2.5;stroke-linecap:round}
-footer{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px 36px;padding:16px max(16px,3vw) calc(20px + env(safe-area-inset-bottom));background:var(--zone);position:relative;z-index:1}
+footer{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px 36px;padding:16px max(16px,3vw) calc(20px + env(safe-area-inset-bottom));background:var(--zone);position:relative;z-index:1}
 #hold{width:100%;min-height:60px;border-radius:30px;font-size:20px;background:var(--red);color:#fff}#hold:focus-visible{outline-color:var(--ink)}#hold:disabled{background:var(--off);transform:none;cursor:default}
 .go p{margin:10px 0 6px}footer small{display:block;font-size:14px}.key{display:inline-block;width:22px;height:22px;vertical-align:-6px;margin-right:6px}
 footer h2{margin:0 0 4px;font-size:17px}footer h2 span{font-weight:400}footer ul{list-style:none;margin:0;padding:0}footer li{display:flex;align-items:center;gap:6px;min-height:44px}footer li span{flex:1;line-height:1.2;overflow-wrap:anywhere}
 footer li button{padding:0 10px;font-size:15px;background:none;color:var(--ink);text-decoration:underline;text-underline-offset:3px}.no{opacity:.8}
 [hidden]{display:none!important}
+#add{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px;margin:8px 0}#add input,#add select{height:44px;padding:0 12px;border:2px solid var(--off);border-radius:8px;background:var(--zone);color:var(--ink);font:16px "IBM Plex Sans Condensed","Arial Narrow",sans-serif}#add input{grid-column:1/-1}#add :is(input,select):focus{outline:0;border-color:var(--ink)}#add button{border-radius:8px}#qs{margin:8px 0 0;font-weight:600}#q{max-height:176px;overflow:auto}
+@media(max-width:960px){footer{grid-template-columns:repeat(2,minmax(0,1fr))}.go{grid-column:1/-1}}
 @media(max-width:640px){footer{grid-template-columns:minmax(0,1fr)}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 </style></head><body>
@@ -531,12 +662,13 @@ footer li button{padding:0 10px;font-size:15px;background:none;color:var(--ink);
 <main id="stage"><svg id="svg" aria-label="Your Claude sessions, drawn as wheels driven by your pedals"></svg><p id="none" hidden>No Claude sessions are open on this computer. Start one and its wheel appears here.</p>
 <div id="card" tabindex="-1" role="dialog" aria-label="Wheel details"><button id="shut" aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6L18 18M18 6L6 18"/></svg></button><h2 id="cn"></h2><p class="s" id="cs"></p><p id="cd"></p><div class="cx" id="cx"><span id="ct"></span><i><b id="cb"></b></i></div><div id="act"></div><p id="say" role="status" hidden></p></div></main>
 <footer><div class="go"><button id="hold" disabled>Pedal</button><p id="nx"></p><small><svg class="key" viewBox="0 0 24 24" aria-hidden="true"><circle class="tire" cx="12" cy="12" r="9" stroke-width="6"/><circle class="tok" cx="12" cy="12" r="9" stroke-width="3.6" pathLength="100" stroke-dasharray="60 200" transform="rotate(-90 12 12)"/></svg>Yellow line: how full that agent's memory is.</small></div>
+<section><h2>Up next <span id="qn"></span></h2><form id="add" hidden><input id="new" aria-label="Add a job" placeholder="Add a job" autocomplete="off" maxlength="4000"><select id="who" aria-label="Which folder is it for"></select><button>Add</button></form><ul id="q"></ul><p id="qs" role="status" hidden></p></section>
 <section><h2>Finished, check these <span id="on"></span></h2><ul id="o"></ul></section></footer>
 <script>
 {
 const $=i=>document.getElementById(i),svg=$('svg'),stage=$('stage'),card=$('card'),still=matchMedia('(prefers-reduced-motion:reduce)').matches;
 // leads = sessions, each with its helpers in .hs. all = every wheel. Wheels keep their object between updates, so they keep turning.
-const you={x:0,y:0,a:.6,v:0};let leads=[],all=[],nodes=new Map(),shape=null,tall=false,ready=false,online=false,now=0,turn=0,open=null,pinned=false,timer,listed='',drawn='',pick=null,sent='';const KEY='__PAGE_KEY__';
+const you={x:0,y:0,a:.6,v:0};let leads=[],all=[],nodes=new Map(),shape=null,tall=false,ready=false,online=false,now=0,turn=0,open=null,pinned=false,timer,listed='',drawn='',pick=null,sent='',queue=[],spots=[],canStart=false,starting=false,queued='',spotted='';const KEY='__PAGE_KEY__';
 const WAIT={'permission prompt':'Needs your OK','input needed':'Question for you'};
 const span=s=>{const m=Math.max(1,Math.round(s/60));return m<60?m+'m':m<1440?`${Math.floor(m/60)}h ${m%60}m`:`${Math.floor(m/1440)}d ${Math.floor(m%1440/60)}h`};
 const behind=a=>{const n=a.background?.count;return n>1?`${n} commands are`:'A command is'};
@@ -594,15 +726,27 @@ function paint(){if(!ready)return;
   put(e.querySelector('.nm'),cut(a.name,a.helper?(tall?10:13):21));put(e.querySelector('.st'),a.helper?'':s.s);put(e.querySelector('.bn'),bn);
   e.setAttribute('aria-label',`${a.name}, ${s.s}${bn?', '+bn:''}`);e.querySelector('.tok').setAttribute('stroke-dasharray',pct(a)+' 200')}
  const n=leads.length;put($('sum'),n?`${n} session${n>1?'s':''} on the go`:'Nothing running');$('none').hidden=n>0||!online;
- const N=nextUp();put($('hold'),N.l);put($('nx'),N.d);$('hold').disabled=!N.f;lists()}
+ const N=nextUp();put($('hold'),N.l);put($('nx'),N.d);$('hold').disabled=!N.f;lists();jobs()}
 
-// One pedal = the next useful thing: a stuck session first, then finished work to check.
+// One pedal = the next useful thing: a stuck session first, then the next job, then finished work to check.
+// A job waits while a session is busy in its folder, so two agents don't edit the same files. Its Start button skips the wait.
+const taken=j=>leads.some(a=>a.place===j.place&&(a.status==='working'||a.status==='needs')),ripe=()=>queue.find(j=>!taken(j));
 const stuck=()=>leads.filter(a=>look(a).k==='need'),finished=()=>leads.filter(a=>look(a).k==='idle').sort((a,b)=>(b.since||0)-(a.since||0));
 function nextUp(){const pick=l=>l[turn%l.length],need=stuck(),fin=finished();
  if(!online)return{l:'Not connected',d:''};
  if(need.length){const a=pick(need);return{l:'Pedal: answer '+cut(a.name,24),d:look(a).s+(a.ask?'. Pick a reply and the wheel turns.':'. Open it to see what it needs.'),f:()=>see(a)}}
+ const j=canStart&&ripe();if(starting)return{l:'Starting\u2026',d:'Its wheel appears in a few seconds.'};
+ if(j)return{l:'Pedal: start next job',d:`Starts \u201c${cut(j.text,60)}\u201d in ${j.folder}.`,f:()=>start(j)};
  if(fin.length){const a=pick(fin);return{l:'Pedal: check '+cut(a.name,24),d:'Nothing is stuck. This one is waiting for its next message.',f:()=>see(a)}}
  return leads.length?{l:'Everyone is busy',d:'Nothing needs you. Go and get a coffee.'}:{l:'Nothing to pedal',d:'Start a Claude session and its wheel appears here.'}}
+const note=t=>{$('qs').hidden=!t;put($('qs'),t||'')};
+async function start(j){if(starting)return;starting=true;note('');paint();const bad=await post('start',{id:j.id});if(!bad){queue=queue.filter(q=>q!==j);you.v=5}
+ note(bad||'Opened in a new Terminal window. If no wheel appears, it may be asking you to trust that folder.');setTimeout(()=>{starting=false;paint()},bad?0:2500);paint()}
+function jobs(){const key=JSON.stringify([queue,queue.map(taken),canStart,starting]);if(key!==queued){queued=key;$('qn').textContent=queue.length||'';$('add').hidden=!canStart;
+  $('q').replaceChildren(...(queue.length?queue.map(j=>{const li=mk('li'),n=mk('span',j.text);n.append(mk('small',j.folder+(taken(j)?', waiting for the session there':'')));li.append(n);
+   if(canStart){const b=mk('button','Start','',()=>start(j)),x=mk('button','Remove','',async()=>{const bad=await post('drop',{id:j.id});if(!bad)queue=queue.filter(q=>q!==j);note(bad);paint()});b.disabled=starting;b.setAttribute('aria-label','Start '+j.text);x.setAttribute('aria-label','Remove '+j.text);li.append(b,x)}return li}):[mk('li','Add a job and the pedal starts it when nothing is stuck.','no')]))}
+ const k=JSON.stringify(spots);if(k!==spotted&&document.activeElement!==$('who')){spotted=k;const was=$('who').value;$('who').replaceChildren(...spots.map(p=>{const o=mk('option',p.name);o.value=p.id;return o}));if(spots.some(p=>p.id===was))$('who').value=was}}
+$('add').onsubmit=async e=>{e.preventDefault();const text=$('new').value.trim();if(!text)return;const bad=await post('job',{text,place:$('who').value});note(bad);if(!bad){$('new').value='';await refresh()}};
 function push(){const N=nextUp();if(!N.f)return;turn++;you.v=5;N.f();paint()}
 const ago=a=>a.since?`${look(a).s}, ${span(now-a.since/1000)} ago`:look(a).s;
 function lists(){const l=finished(),key=l.map(a=>a.id+a.name+ago(a)).join()+online;if(key===listed)return;listed=key;$('on').textContent=l.length||'';
@@ -660,19 +804,19 @@ svg.addEventListener('click',e=>{if(e.target.closest('#you'))return push();const
 svg.addEventListener('keydown',e=>{const a=hit(e);if(a&&(e.key==='Enter'||e.key===' ')){e.preventDefault();show(a);pinned=true;$('shut').focus()}});
 $('shut').onclick=shut;$('hold').onclick=push;
 document.addEventListener('click',e=>{if(open&&card.classList.contains('sheet')&&!e.composedPath().some(n=>n===card||n.id==='you'||n.tagName==='BUTTON'||n.classList?.contains('w')))hide()});
-addEventListener('keydown',e=>{if(e.key==='Escape'&&open)shut();if(e.code==='Space'&&!e.target.closest?.('.w,button,input,a')){e.preventDefault();if(!e.repeat)push()}});
+addEventListener('keydown',e=>{if(e.key==='Escape'&&open)shut();if(e.code==='Space'&&!e.target.closest?.('.w,button,input,select,a')){e.preventDefault();if(!e.repeat)push()}});
 let ty=0;card.addEventListener('touchstart',e=>ty=e.touches[0].clientY,{passive:true});card.addEventListener('touchend',e=>{if(card.classList.contains('sheet')&&!e.target.closest('input,pre')&&Math.abs(e.changedTouches[0].clientY-ty)>50){e.preventDefault();hide()}});
 
 function sync(list){const next=new Map(),keep=d=>{const a=Object.assign(nodes.get(d.id)||{a:Math.random()*6,v:0},{ask:null},d);next.set(d.id,a);return a};
  leads=list.map(keep);for(const a of leads)a.hs=a.helpers.slice(0,5).map(h=>Object.assign(keep(h),{helper:1,p:a,context:200000}));
  nodes=next;all=[...next.values()];if(open&&!next.has(open.id))hide()}
-async function load(){
- try{const r=await fetch('state',{signal:AbortSignal.timeout(8000)});if(!r.ok)throw 0;const d=await r.json();online=!d.error&&d.at>0;now=d.now;sync(d.agents);
+async function refresh(){
+ try{const r=await fetch('state',{signal:AbortSignal.timeout(8000)});if(!r.ok)throw 0;const d=await r.json();online=!d.error&&d.at>0;now=d.now;queue=d.jobs;spots=d.places;canStart=d.canStart;sync(d.agents);
   const s=all.map(a=>a.id+(a.p?.id||'')).join();if(s!==shape){shape=s;build()}else paint();
   if(open){fill();place()}usage(d.usage);if(d.demo)put($('use').lastChild,'Demo with made-up sessions');const n=stuck().length;
   put($('sub'),d.error?`Can't read your sessions: ${d.error}`:!online?'Looking for your sessions\u2026':n?`${n} ${n>1?'wheels need':'wheel needs'} you.`:leads.length?'Nothing is stuck.':'')
- }catch(e){online=false;paint();put($('sub'),"Can't reach your computer. It may be asleep, or wheels.py isn't running.")}
- setTimeout(load,document.hidden?15000:online?3000:1000)}
+ }catch(e){online=false;paint();put($('sub'),"Can't reach your computer. It may be asleep, or wheels.py isn't running.")}}
+async function load(){await refresh();setTimeout(load,document.hidden?15000:online?3000:1000)}
 let last=performance.now();
 requestAnimationFrame(function tick(t){const d=Math.min(.05,Math.max(0,(t-last)/1000));last=t;requestAnimationFrame(tick);if(!ready)return;let any=0;
  for(const a of all){const to=online&&look(a).k==='go'?1:0;any=Math.max(any,to);a.v+=(to-a.v)*Math.min(1,d*(to?1:.6));if(!still)a.a+=a.v*4*d}
@@ -693,6 +837,8 @@ def main():
             return hook()
         except Exception:
             return  # never get in the way of Claude Code's own prompt
+    if cmd == "job" and len(sys.argv) > 2:
+        return run_job(sys.argv[2])
     if cmd in ("setup", "unsetup"):
         return setup(remove=cmd == "unsetup")
     if cmd not in ("run", "demo"):
