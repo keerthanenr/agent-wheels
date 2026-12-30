@@ -2,7 +2,7 @@
 
 **Every Claude Code and Codex session on your Mac, drawn as a spinning wheel. When one stops, you pedal.**
 
-![Four sessions drawn as wheels around a red pedal. Two are red because they need an answer.](docs/wheels.jpg)
+![The demo: two wheels are red, the pedal opens each one, an answer sets it spinning, then the pedal starts the next job.](docs/demo.gif)
 
 A wheel spins while its agent works. It turns red when the agent is stuck on you. Press the pedal and it takes you to the next session that needs something, so you can answer and move on.
 
@@ -20,6 +20,13 @@ Open http://localhost:8799. For your real sessions:
 ```sh
 python3 wheels.py setup   # plan usage, answering from the page, and Codex approvals
 python3 wheels.py
+```
+
+Or give this to your agent:
+
+```
+Set up Agent wheels for me from https://github.com/keerthanenr/agent-wheels.
+Read the README and wheels.py first, and tell me what setup changes before you run it.
 ```
 
 It's one Python file with nothing to install. It needs Python 3.9+ and [Claude Code](https://claude.com/claude-code). Keep the file where it is after `setup`, because Claude Code runs it from there. `python3 wheels.py unsetup` takes it out again.
@@ -78,6 +85,10 @@ Install [Tailscale](https://tailscale.com) on both, run `tailscale serve --bg 87
 - Codex approvals and phone access are new and lightly tested.
 - It only sees Claude Code and Codex sessions on this computer, not claude.ai chats or cloud sessions.
 - Session status and transcripts aren't a stable format, so a Claude Code update could break parts of it.
+
+## Contributing
+
+Bug reports and small fixes are welcome. It has only run on a few machines so far, so "it didn't work on mine" is useful: say which Mac or Linux version, terminal app and Claude Code version you have. Please keep it to one file with no dependencies, and don't paste chat text or `~/.wheels` files into issues.
 
 ## Licence
 
