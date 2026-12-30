@@ -861,7 +861,7 @@ def demo():
         def agent(sid, name, folder, status, tokens, helpers=(), **more):
             busy = (t - start) * 40 if status == "working" else 0
             return {"id": sid, "cwd": "/demo/" + folder, "tty": None, "name": name, "folder": folder, "status": status, "background": None, "waitingFor": None,
-                    "since": (t - 480) * 1000, "startedAt": 1, "tokens": int(tokens + busy), "context": 200_000, "contextKnown": True,
+                    "since": (start - 480) * 1000, "startedAt": 1, "tokens": int(tokens + busy), "context": 200_000, "contextKnown": True,
                     "helpers": [{"id": f"{sid}-{i}", "name": n, "tokens": 20_000 + 17_000 * i} for i, n in enumerate(helpers)], **more}
 
         def state(sid):
@@ -1337,7 +1337,7 @@ h1{margin:0;font-size:clamp(32px,4.4vw,50px);line-height:1.05;letter-spacing:-.0
 #use b,.cx b{display:block;height:100%;background:var(--ink)}#use small{font-size:14px}
 main{flex:1 0 auto;min-height:440px;position:relative}
 #svg{position:absolute;inset:0;width:100%;height:100%;user-select:none;-webkit-user-select:none}
-.w,#you{cursor:pointer;outline:none}.halo{fill:none;stroke:var(--ink);stroke-width:3;opacity:0;transition:opacity .15s}
+.cg{fill:var(--red);transition:fill .3s}.ct{stroke:var(--red);transition:stroke .3s}.rest .cg{fill:var(--off)}.rest .ct{stroke:var(--off)}#you.rest{cursor:default}#you.rest:hover .halo{opacity:0}.w,#you{cursor:pointer;outline:none}.halo{fill:none;stroke:var(--ink);stroke-width:3;opacity:0;transition:opacity .15s}
 .w:hover .halo,.w:focus-visible .halo,.w.on .halo,#you:hover .halo{opacity:1}
 .disc{fill:transparent;transition:fill .4s}.tire{fill:none;stroke:var(--tire);transition:stroke .4s}.tok{fill:none;stroke:var(--tok)}
 .rim,.sp{fill:none;stroke:var(--rim);transition:stroke .4s}.hub{fill:var(--hub);transition:fill .4s}.val{stroke:var(--hub);stroke-linecap:round}
@@ -1411,7 +1411,7 @@ function belt(p,q,id){const d=Math.hypot(q.x-p.x,q.y-p.y),R=p===you?(tall?14:9):
 function wheel(a,i){const r=a.r,w=Math.max(r*.17,6.5),q=r-w/2;
  return `<g class="w" data-i="${i}" tabindex="0" role="button" transform="translate(${a.x} ${a.y})"><circle class="halo" r="${r+6}"/><circle class="disc" r="${r-w*.5}"/><circle class="tire" r="${q}" stroke-width="${w}"/><g class="rot"><circle class="rim" r="${r-w*1.35}" stroke-width="${w*.45}"/><path class="sp" stroke-width="${r*.028}" d="${ring(14,(j,t)=>`M${xy(r*.16,t+(j%2?.9:-.9))}L${xy(r-w*1.4,t)}`)}"/><path class="val" stroke-width="${r*.12}" d="M${r*.52} 0H${r*.66}"/></g><circle class="tok" r="${q}" stroke-width="${w*.6}" pathLength="100" stroke-dasharray="0 200" transform="rotate(-90)"/><circle class="hub" r="${r*.17}"/><g class="bg" transform="translate(${r*.74} ${r*.74})"><circle class="bgo" r="13"/><g class="bgr"><circle class="bgc" r="7"/>${ring(8,(j,t)=>`<path class="bgt" d="M${xy(6.5,t)}L${xy(10,t)}"/>`)}</g></g><text class="nm"></text><text class="st"></text><text class="bn"></text></g>`}
 function crank(){const r=tall?44:66,l=r*1.32;
- return `<g id="you"><circle class="halo" r="${l+18}"/><circle r="${l+14}" fill="transparent"/><g id="cr"><circle r="${r}" fill="var(--red)"/><circle r="${r}" fill="none" stroke="var(--red)" stroke-width="10" stroke-dasharray="${r*2*Math.PI/56}"/>${ring(5,(i,t)=>{const [p,q]=xy(r*.62,t).split(' ');return `<circle cx="${p}" cy="${q}" r="${r*.2}" fill="var(--bg)"/>`})}<path d="M${-l} 0H${l}" stroke="var(--hub)" stroke-width="${r*.2}" stroke-linecap="round"/><circle r="${r*.17}" fill="var(--rim)"/></g>${[1,-1].map(s=>`<g class="ped" data-s="${s*l}"><rect x="${-r*.36}" y="${-r*.11}" width="${r*.72}" height="${r*.22}" rx="4" fill="var(--rim)" stroke="var(--hub)" stroke-width="3"/></g>`).join('')}<text class="nm" id="yn">You</text></g>`}
+ return `<g id="you"><circle class="halo" r="${l+18}"/><circle r="${l+14}" fill="transparent"/><g id="cr"><circle r="${r}" class="cg"/><circle r="${r}" fill="none" class="ct" stroke-width="10" stroke-dasharray="${r*2*Math.PI/56}"/>${ring(5,(i,t)=>{const [p,q]=xy(r*.62,t).split(' ');return `<circle cx="${p}" cy="${q}" r="${r*.2}" fill="var(--bg)"/>`})}<path d="M${-l} 0H${l}" stroke="var(--hub)" stroke-width="${r*.2}" stroke-linecap="round"/><circle r="${r*.17}" fill="var(--rim)"/></g>${[1,-1].map(s=>`<g class="ped" data-s="${s*l}"><rect x="${-r*.36}" y="${-r*.11}" width="${r*.72}" height="${r*.22}" rx="4" fill="var(--rim)" stroke="var(--hub)" stroke-width="3"/></g>`).join('')}<text class="nm" id="yn">You</text></g>`}
 
 // Each app has an area, split by a horizon: cloud agents in the sky, this computer's on the ground.
 // One long chain from your pedal runs along the horizon, and every wheel is driven from it. On a phone the areas stack and the chain runs down the side.
@@ -1462,19 +1462,21 @@ function paint(){if(!ready)return;
   e.setAttribute('aria-label',`${a.name}, ${a.helper?'':maker(a)+', '+home(a)+', '}${s.s}${bn?', '+bn:''}`);e.querySelector('.tok').setAttribute('stroke-dasharray',pct(a)+' 200')}
  for(const c of svg.querySelectorAll('.cnt')){const mine=leads.filter(a=>(a.app||'claude')===c.dataset.a),bad=mine.filter(a=>look(a).k==='need').length,go=mine.filter(a=>a.status==='working').length;put(c,bad?`${bad} ${bad>1?'need':'needs'} you`:go?go+' working':'');c.setAttribute('class','cnt'+(bad?' need':''))}
  const n=leads.filter(a=>!RESTING.has(a.status)).length;put($('sum'),n?`${n} session${n>1?'s':''} on the go`:'Nothing running');$('none').hidden=areas.length>0||!online;
- const N=nextUp();put($('hold'),N.l);put($('nx'),N.d);$('hold').disabled=!N.f;lists();jobs()}
+ const N=nextUp();put($('hold'),N.l);put($('nx'),N.d);$('hold').disabled=!N.f;$('you').classList.toggle('rest',!N.f);lists();jobs()}
 
 // One pedal = the next useful thing: a stuck session first, then the next job, then finished work to check.
 // A job waits while a session is busy in its folder, so two agents don't edit the same files. Its Start button skips the wait.
 const taken=j=>j.place&&leads.some(a=>a.place===j.place&&['working','needs','sent'].includes(a.status)),ripe=()=>queue.find(j=>!taken(j));
-const stuck=()=>leads.filter(a=>look(a).k==='need'),finished=()=>leads.filter(a=>look(a).k==='idle'&&!RESTING.has(a.status)&&a.status!=='sent').sort((a,b)=>(b.since||0)-(a.since||0));
+const mark=a=>a.status+(a.since||''),seen=(()=>{try{return JSON.parse(localStorage.wheelsSeen||'{}')}catch(e){return{}}})();
+const check=a=>{if(a.helper||look(a).k!=='idle')return;seen[a.id]=mark(a);for(const i of Object.keys(seen))if(!nodes.has(i))delete seen[i];try{localStorage.wheelsSeen=JSON.stringify(seen)}catch(e){}paint()};
+const stuck=()=>leads.filter(a=>look(a).k==='need'),finished=()=>leads.filter(a=>look(a).k==='idle'&&!RESTING.has(a.status)&&a.status!=='sent'&&seen[a.id]!==mark(a)).sort((a,b)=>(b.since||0)-(a.since||0));
 function nextUp(){const pick=l=>l[turn%l.length],need=stuck(),fin=finished();
  if(!online)return{l:'Not connected',d:''};
  if(need.length){const a=pick(need);return{l:'Pedal: answer '+cut(a.name,24),d:look(a).s+(a.ask?'. Pick a reply and the wheel turns.':'. Open it to see what it needs.'),f:()=>see(a)}}
  const j=canStart&&ripe();if(starting)return{l:'Starting\u2026',d:'Its wheel appears in a few seconds.'};
  if(j)return{l:'Pedal: start next job',d:`Starts \u201c${cut(j.text,60)}\u201d ${j.app==='grokbot'?'in Grok Bot':cloud(j)?'with '+j.app.slice(4):`in ${j.folder}`}${j.app==='codex'?' with Codex':''}.`,f:()=>start(j)};
  if(fin.length){const a=pick(fin);return{l:'Pedal: check '+cut(a.name,24),d:a.status==='unread'?'Nothing is stuck. One of your bots has something new.':'Nothing is stuck. This one is waiting for its next message.',f:()=>see(a)}}
- return leads.some(a=>!RESTING.has(a.status))?{l:'Everyone is busy',d:'Nothing needs you. Go and get a coffee.'}:{l:'Nothing to pedal',d:'Add a job to Up next, or start a session, and its wheel appears here.'}}
+ return leads.some(a=>!RESTING.has(a.status))?{l:'Nothing needs you',d:leads.some(a=>a.status==='working')?'Every chat is busy or already checked. Go and get a coffee.':'You have checked every chat.'}:{l:'Nothing to pedal',d:'Add a job to Up next, or start a session, and its wheel appears here.'}}
 const note=(t,back)=>{$('qs').hidden=!t;$('qs').replaceChildren(t||'');if(back)$('qs').append(mk('button','Put it back','',back))},label=j=>tools.find(t=>t.id===j.app)?.name||(j.app==='grokbot'?'Grok Bot':j.app.replace('bot:',''));
 async function start(j){if(starting)return;starting=true;note('');paint();const bad=await post('start',{id:j.id});if(!bad){queue=queue.filter(q=>q!==j);you.v=5}
  if(!bad&&j.app==='grokbot')note("It's in Grok Bot's message box, ready for you to send. If it isn't, set a primary Bot in the app first.",async()=>{note(await post('job',{text:j.text,app:j.app}));refresh()});
@@ -1488,6 +1490,7 @@ $('add').onsubmit=async e=>{e.preventDefault();const text=$('new').value.trim();
 const say=t=>{$('hs').hidden=!t;put($('hs'),t||'')};
 $('al').onclick=async()=>{const on=!alerts,bad=await post('alerts',{on});say(bad||(on?'You get a Mac alert when a wheel turns red and this page is not in front.':'Alerts are off.'));refresh()};
 $('ph').onclick=async()=>say(await post('code',{}));$('fg').onclick=async()=>{say(await post('forget',{})||'Done. Every phone needs a new code to connect.');refresh()};
+// Looks through every chat. If none of them needs you, the pedals don't turn.
 function push(){const N=nextUp();if(!N.f)return;turn++;you.v=5;N.f();paint()}
 const ago=a=>a.since?`${look(a).s}, ${span(now-a.since/1000)} ago`:look(a).s;
 function lists(){const l=finished(),key=l.map(a=>a.id+a.name+ago(a)).join()+online;if(key===listed)return;listed=key;$('on').textContent=l.length||'';
@@ -1535,14 +1538,14 @@ function place(){const e=open.el.querySelector('.disc').getBoundingClientRect(),
  card.style.left=x+'px';card.style.top=Math.max(8,Math.min(y,m.height-h-8))+'px'}
 function show(a){clearTimeout(timer);if(open===a)return;hide();open=a;a.el.classList.add('on');fill();place();card.classList.add('show')}
 function hide(){clearTimeout(timer);open?.el?.classList.remove('on');open=null;pinned=false;drawn='';pick=null;tell('');card.classList.remove('show')}
-function see(a){if(!a)return;a.el.scrollIntoView({block:'nearest',behavior:'instant'});show(a);place();pinned=true;card.focus({preventScroll:true})}
+function see(a){if(!a)return;a.el.scrollIntoView({block:'nearest',behavior:'instant'});show(a);place();pinned=true;card.focus({preventScroll:true});check(a)}
 const later=()=>{clearTimeout(timer);if(!pinned)timer=setTimeout(hide,260)},hit=e=>all[e.target.closest?.('.w')?.dataset.i];
 const shut=()=>{const g=open?.el;hide();g?.focus({preventScroll:true})};
 svg.addEventListener('pointerover',e=>{const a=hit(e);if(e.pointerType==='mouse'&&a&&!pinned)show(a)});
 svg.addEventListener('pointerout',e=>{if(e.pointerType==='mouse'&&hit(e)&&!e.relatedTarget?.closest?.('.w.on'))later()});
 card.addEventListener('pointerenter',()=>clearTimeout(timer));card.addEventListener('pointerleave',e=>{if(e.pointerType==='mouse')later()});
-svg.addEventListener('click',e=>{if(e.target.closest('#you'))return push();const a=hit(e);if(!a)return hide();show(a);pinned=true});
-svg.addEventListener('keydown',e=>{const a=hit(e);if(a&&(e.key==='Enter'||e.key===' ')){e.preventDefault();show(a);pinned=true;$('shut').focus()}});
+svg.addEventListener('click',e=>{if(e.target.closest('#you'))return push();const a=hit(e);if(!a)return hide();show(a);pinned=true;check(a)});
+svg.addEventListener('keydown',e=>{const a=hit(e);if(a&&(e.key==='Enter'||e.key===' ')){e.preventDefault();show(a);pinned=true;$('shut').focus();check(a)}});
 $('shut').onclick=shut;$('hold').onclick=push;
 document.addEventListener('click',e=>{if(open&&card.classList.contains('sheet')&&!e.composedPath().some(n=>n===card||n.id==='you'||n.tagName==='BUTTON'||n.classList?.contains('w')))hide()});
 addEventListener('keydown',e=>{if(e.key==='Escape'&&open)shut();if(e.code==='Space'&&!e.target.closest?.('.w,button,input,select,a')){e.preventDefault();if(!e.repeat)push()}});
@@ -1559,9 +1562,9 @@ async function refresh(){
  }catch(e){online=false;paint();put($('sub'),"Can't reach your computer. It may be asleep, or wheels.py isn't running.")}}
 async function load(){await refresh();setTimeout(load,document.hidden?15000:online?3000:1000)}
 let last=performance.now();
-requestAnimationFrame(function tick(t){const d=Math.min(.05,Math.max(0,(t-last)/1000));last=t;requestAnimationFrame(tick);if(!ready)return;let any=0;
- for(const a of all){const to=online&&look(a).k==='go'?1:0;any=Math.max(any,to);a.v+=(to-a.v)*Math.min(1,d*(to?1:.6));if(!still)a.a+=a.v*4*d}
- you.v+=((any?.8:0)-you.v)*Math.min(1,d*1.5);if(!still)you.a+=you.v*d;
+requestAnimationFrame(function tick(t){const d=Math.min(.05,Math.max(0,(t-last)/1000));last=t;requestAnimationFrame(tick);if(!ready)return;
+ for(const a of all){const to=online&&look(a).k==='go'?1:0;a.v+=(to-a.v)*Math.min(1,d*(to?1:.6));if(!still)a.a+=a.v*4*d}
+ you.v=you.v<.05?0:you.v*Math.exp(-1.6*d);if(!still)you.a+=you.v*d;
  for(const a of all){a.rot.setAttribute('transform',`rotate(${(a.a*57.296%360).toFixed(1)})`);a.belt.setAttribute('stroke-dashoffset',(-(a.p||you).a*22%1000).toFixed(1))}
  svg.querySelectorAll('.belt[data-i=m]').forEach(b=>b.setAttribute('stroke-dashoffset',(-you.a*22%1000).toFixed(1)));
  $('cr').setAttribute('transform',`rotate(${you.a*57.296})`);svg.querySelectorAll('.ped').forEach(p=>p.setAttribute('transform',`translate(${p.dataset.s*Math.cos(you.a)} ${p.dataset.s*Math.sin(you.a)})`))});

@@ -4,7 +4,7 @@
 
 ![The demo: two wheels are red, the pedal opens each one, an answer sets it spinning, then the pedal starts the next job.](docs/demo.gif)
 
-A wheel spins while its agent works. It turns red when the agent is stuck on you. Press the pedal and it takes you to the next session that needs something, so you can answer and move on.
+A wheel spins while its agent works. It turns red when the agent is stuck on you. Press the pedal and it looks through every session and takes you to the next one that needs something. If none do, it goes grey and doesn't turn.
 
 ## Try it
 
